@@ -20,6 +20,11 @@
 @                                     for logicals, AddWithCarry for
 @                                     arithmetic) and the ADD/SUB SP forms.
 @                                     Ground truth from the literal pool.
+@   [7] data processing (plain binary immediate): ADDW/SUBW imm12 packing
+@                                     (i bit, imm3 != 0), the no-flags rule,
+@                                     the SP form and high Rd, plus the
+@                                     32-bit ADR (ADD form forward, SUB form
+@                                     backward) checked against the pool.
 @
 @ Only UNCONDITIONAL B/BL .W are decoded among branches, and gas promotes a
 @ far conditional B<cond> to the undecoded B<cond>.W — so every conditional
@@ -245,6 +250,81 @@ reset:
     b      fail
 .L6end:
 
+    @ ---- [7] Data processing (plain binary immediate), Table A5-12 ----
+    @ hw1 = 11110 i op Rn (op = ir[8:4]: 00000 = Add Wide, 01010 = Subtract
+    @ Wide), hw2 = 0 imm3 Rd imm8; imm32 = ZeroExtend(imm12).  The T4 forms
+    @ carry no S bit: no flags, no IT restrictions.  Rn == 1111 redirects to
+    @ the 32-bit ADR (Align(PC,4) base).
+    @ 7a: ADDW/SUBW arithmetic + imm12 packing (i bit, imm3 != 0).
+    movw r0, #5
+    addw r1, r0, #3              @ r1 = 8
+    cmp  r1, #8
+    bne  .L7ta
+    subw r2, r0, #3              @ r2 = 2
+    cmp  r2, #2
+    bne  .L7ta
+    addw r3, r0, #0x123          @ r3 = 0x128 (imm12 > 255, .W form)
+    movw r4, #0x128
+    cmp  r3, r4
+    bne  .L7ta
+    addw r5, r0, #0x800          @ r5 = 0x805 (i=1)
+    movw r4, #0x805
+    cmp  r5, r4
+    bne  .L7ta
+    addw r6, r0, #0xFFF          @ r6 = 0x1004 (i=1, imm3=111)
+    movw r4, #0x1004
+    cmp  r6, r4
+    bne  .L7ta
+    subw r7, r0, #0x123          @ r7 = 5 - 0x123 = -286
+    ldr.w r4, .Lexp7neg
+    cmp  r7, r4
+    bne  .L7ta
+    b    .L7b
+.L7ta:
+    b    fail
+.L7b:
+    @ 7b: the no-flags rule.  movs sets Z=1; addw/subw must leave it alone
+    @ (their results would flip Z/N if flags were written).
+    movs r0, #0                  @ Z=1
+    addw r1, r0, #1              @ r1 = 1
+    subw r2, r0, #1              @ r2 = -1
+    bne  .L7tb                   @ fail if Z != 1
+    b    .L7c
+.L7tb:
+    b    fail
+.L7c:
+    @ 7c: SP form (Rn==13 legal) + high Rd.
+    addw r3, sp, #16             @ r3 = sp+16
+    addw sp, sp, #16             @ sp += 16 (legal Rn==13)
+    cmp  r3, sp
+    bne  .L7tc
+    subw sp, sp, #16             @ restore sp
+    addw r12, r0, #8             @ r12 = 8 (high Rd, Rn==r0==0)
+    cmp  r12, #8
+    bne  .L7tc
+    b    .L7d
+.L7tc:
+    b    fail
+.L7d:
+    @ 7d: 32-bit ADR.  ADD form (forward label) and SUB form (backward).
+.L7back:
+    nop                          @ backward target (address only)
+    adr.w r2, .L7back            @ SUB form: r2 = Align(pc+4,4) - offset
+    adr.w r1, .L7tgt             @ ADD form: r1 = Align(pc+4,4) + offset
+    nop                          @ gap so the forward offset is non-zero
+.L7tgt:
+    nop                          @ forward target (address only)
+    ldr.w r3, .Laddr7tgt
+    cmp  r1, r3
+    bne  .L7td
+    ldr.w r3, .Laddr7back
+    cmp  r2, r3
+    bne  .L7td
+    b    .L7end
+.L7td:
+    b    fail
+.L7end:
+
     b    pass
 
 fail:
@@ -283,3 +363,9 @@ pass:
     .long 0x00770077
 .Lexp6c:
     .long 0x77007700
+.Lexp7neg:
+    .long -286            @ 5 - 0x123 (subw ground truth)
+.Laddr7tgt:
+    .long .L7tgt          @ forward ADR target address
+.Laddr7back:
+    .long .L7back         @ backward ADR target address

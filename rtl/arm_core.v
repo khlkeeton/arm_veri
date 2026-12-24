@@ -19,11 +19,12 @@
 //   * Stack/multiple: PUSH, POP, STM, LDM (T1 forms).
 //   * Branches: B, B<cond>, CBZ, CBNZ, BX, BLX (reg), MOV/ADD-to-PC;
 //     32-bit unconditional B/BL .W (Phase 5).
-//   * 32-bit Thumb-2 (.W, Phase 5, partial): MOVW/MOVT, LDR (literal) .W and
-//     the data-processing (modified immediate) family — AND/BIC/ORR/ORN/EOR/
+//   * 32-bit Thumb-2 (.W, Phase 5, partial): MOVW/MOVT, LDR (literal) .W, the
+//     data-processing (modified immediate) family — AND/BIC/ORR/ORN/EOR/
 //     ADD/ADC/SBC/SUB/RSB with the MOV/MVN/TST/TEQ/CMN/CMP aliases and the
-//     ADD/SUB SP forms; every other 32-bit encoding halts UNDEFINED until a
-//     later step.
+//     ADD/SUB SP forms — and the data-processing (plain binary immediate)
+//     ADDW/SUBW plus the 32-bit ADR; every other 32-bit encoding halts
+//     UNDEFINED until a later step.
 //   * IT blocks: full ITSTATE semantics; B<cond> uses its own condition field,
 //     every other instruction in a block uses IT[7:4] (CurrentCond(), §A7.3.1).
 //   * Reset: architectural vector fetch — SP from 0x00000000, PC from
@@ -244,6 +245,15 @@ module arm_core (
     // UNPREDICTABLE expansion corner: imm12 in {0x100, 0x200, 0x300}.
     wire        mi_exp_undef = !mi_rot && (mi_imm12[7:0] == 8'd0) &&
                                (mi_imm12[9:8] != 2'b00);
+
+    // 32-bit plain binary immediate (DDI0403E.e A5.3.3 Table A5-12).  Same
+    // imm12 packing as the modified immediate (i:imm3:imm8 = ir[10]:ir2[14:12]:
+    // ir2[7:0]), but used as a plain zero-extended 12-bit value.  The class is
+    // ir[15:11]==11110 with ir[9]==1; op = ir[8:4] (00000 = Add Wide / ADDW,
+    // 01010 = Subtract Wide / SUBW), and Rn == 1111 redirects either to ADR
+    // (Align(PC,4) base).  The T4 forms carry NO S bit: no flags, no IT
+    // restrictions.
+    wire [31:0] pb_imm32 = {20'd0, ir[10], ir2[14:12], ir2[7:0]};
 
     // ---- decoded ALU / operand control (combinational, from ir) ----
     reg  [2:0]  cls;              // instruction class
@@ -1199,10 +1209,13 @@ module arm_core (
         //     ir[9:5] in the ten allocated Table A5-10 ops (AND BIC ORR ORN
         //     EOR ADD ADC SBC SUB RSB) plus the MOV/MVN/TST/TEQ/CMN/CMP
         //     aliases and the ADD/SUB SP forms
+        //   * data processing (plain binary immediate) — ir[15:11]==11110 with
+        //     ir[9]==1 and ir[8:4]==00000 (Add Wide) / 01010 (Subtract Wide);
+        //     Rn==1111 redirects to ADR (Align(PC,4) base)
         //   * LDR (literal) .W — ir[15:11]==11111, ir[10:8]==000, ir[7]=U,
         //     ir[6:4]==101, ir[3:0]==1111; hw2 = Rt imm12
         // Every other 32-bit encoding stays UNDEFINED until a later phase
-        // (plain binary immediate, LDM/STM, multiply/divide, ...).
+        // (SSAT/SBFX/BFI bit-field ops, LDM/STM, multiply/divide, ...).
         // ====================================================================
         default: begin
             if (ir[15:11] == 5'b11110 && ir2[15] == 1'b1) begin
@@ -1246,6 +1259,27 @@ module arm_core (
                     d_wr_en   = 1'b1;
                     d_res_cls = 3'd4;
                 end
+            end else if (ir[15:11] == 5'b11110 && ir[9] == 1'b1 &&
+                         (ir[8:4] == 5'b00000 || ir[8:4] == 5'b01010)) begin
+                // ---- data processing (plain binary immediate), Table A5-12 ----
+                // op = ir[8:4]: 00000 = Add Wide (ADDW), 01010 = Subtract Wide
+                // (SUBW).  ir[3:0] = Rn; Rn == 1111 redirects either to ADR,
+                // which takes Align(PC,4) as operand1 instead of Rn.  imm32 =
+                // ZeroExtend(imm12), imm12 = i:imm3:imm8 (same packing as the
+                // modified immediate).  These forms have NO S bit: flags are
+                // never written, and there are no IT restrictions or register
+                // UNPREDICTABLE corners.
+                cls       = CLS_ALU;
+                rd_a      = ir[3:0];
+                d_rd      = ir2[11:8];
+                d_op2_imm = 1'b1;
+                d_imm     = pb_imm32;
+                d_wr_en   = 1'b1;
+                d_setflags= 1'b0;
+                if (ir[3:0] == 4'd15) begin
+                    d_op1_sel = 2'd3;             // ADR: Align(PC,4) base
+                end
+                d_alu_op = (ir[8:4] == 5'b00000) ? ALU_ADD : ALU_SUB;
             end else if (ir[15:11] == 5'b11110 && mi_op_ok) begin
                 // ---- data processing (modified immediate), Table A5-10 ----
                 // Aliases share the shell (see the wire-block comment): the

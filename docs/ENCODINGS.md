@@ -256,7 +256,9 @@ group's unconditional B/BL `.W` (`op1=10`, i.e. `ir[15:11]=11110`, branch
 sub-class flagged by `ir2[15]=1`), **MOVW/MOVT** (`ir[15:11]=11110`,
 `ir[9:4]=100100`/`101100`), **data processing (modified immediate)**
 (`ir[15:11]=11110`, `ir[10]=i`, `ir[9:5]` = one of the ten Table A5-10 ops),
-and **LDR (literal) `.W`** (`ir[15:11]=11111`,
+**data processing (plain binary immediate)** (`ir[15:11]=11110`, `ir[9]=1`,
+`ir[8:4]` = 00000 ADDW / 01010 SUBW, with `Rn==1111` redirecting to the 32-bit
+ADR), and **LDR (literal) `.W`** (`ir[15:11]=11111`,
 `ir[10:8]=000`, `ir[7]=U`, `ir[6:4]=101`, `ir[3:0]=1111`). Every other 32-bit
 encoding stays UNDEFINED.
 
@@ -337,10 +339,12 @@ ir2 (hw2): 0 imm3[2:0] Rd[3:0] imm8[7:0]  hw2[15] fixed 0, Rd = hw2[11:8]
 imm12 = i:imm3:imm8 = ir[10] : ir2[14:12] : ir2[7:0]
 ```
 
-Every allocated op has `op[4]=0`, so none can collide with MOVW/MOVT/ADDW/SUBW
-(`op[5]=1`) or the branch arm (`ir2[15]=1`). Decode order inside the `11110`
-group: **branch** (`ir2[15]==1`) → **MOVW** (`ir[9:4]==100100`) → **MOVT**
-(`ir[9:4]==101100`) → **modified immediate** (`op` allocated below) → UNDEF.
+Every allocated op has `op[4]=0` (i.e. `ir[9]=0`), so none can collide with
+MOVW/MOVT/ADDW/SUBW (`ir[9]=1`) or the branch arm (`ir2[15]=1`). Decode order
+inside the `11110` group: **branch** (`ir2[15]==1`) → **MOVW**
+(`ir[9:4]==100100`) → **MOVT** (`ir[9:4]==101100`) → **plain binary immediate**
+(`ir[9]==1`, `ir[8:4]` ∈ {00000, 01010}) → **modified immediate** (`op`
+allocated below) → UNDEF.
 
 **Allocated `op` (hw1[9:5])**. `imm32` = ThumbExpandImm_C(imm12) below; N/Z
 always come from the result (`result<31>` / `IsZeroBit`); the C/V column gives
@@ -454,18 +458,71 @@ promotes to the undecoded 32-bit `sub.w` (`0xEBxx`), while `add`/`cmp`-reg stay
 to `cmn.w rX, #N` (decoded). Far conditional branches promote to `b<c>.w`
 (undecoded), so tests keep them within the ±256 range via trampolines.
 
+### Data processing (plain binary immediate) — Table A5-12  (phase 5 step 4)
+
+The `11110` group's unmodified-immediate sibling. `ir[9]=1` separates it from
+the modified-immediate class (every allocated modified op has `ir[9]=0`), and
+`ir[4]` is **not** an S bit — it is the low bit of the op field, so the T4 forms
+carry **no flags and no IT restrictions**. Phase 5 decodes the two allocated
+arithmetic ops plus the ADR redirect:
+
+```
+ir  (hw1): 11110 i 1 op[4:0] Rn[3:0]     ir[15:11]=11110, ir[10]=i, ir[9]=1,
+                                           ir[8:4]=op, ir[3:0]=Rn.  No S bit.
+ir2 (hw2): 0 imm3[2:0] Rd[3:0] imm8[7:0]  hw2[15] fixed 0, Rd = hw2[11:8]
+imm12 = i:imm3:imm8 = ir[10] : ir2[14:12] : ir2[7:0]   (same packing as modified)
+imm32 = ZeroExtend(imm12)                    (plain — NOT ThumbExpandImm_C)
+```
+
+| op (`ir[8:4]`) | instruction | Rd = |
+|----------------|-------------|------|
+| `00000` | **ADDW** (Add Wide) | `Rn + imm32` |
+| `01010` | **SUBW** (Subtract Wide) | `Rn − imm32` |
+| `00000`/`01010` with `Rn==1111` | **ADR** (32-bit) | `Align(epc+4,4) ± imm32` |
+
+No flags are ever written (the operation is `AddWithCarry(Rn, imm32, '0')` /
+`AddWithCarry(Rn, ~imm32, '1')` with `setflags=false`), there are no UNPREDICTABLE
+register corners (`Rd`/`Rn` range over r0–r15; `Rn==13` (SP) is legal), and the
+forms execute in any IT slot. The 32-bit **ADR** reuses the `Align(PC,4)` base of
+the 16-bit ADR T1: the ADDW shell gives the forward (ADD) form, the SUBW shell
+the backward (SUB) form used for labels before the instruction (spec ADR T2).
+
+Verified bytes (gas 13.2, probes 24/26/27/28):
+
+| instruction | bytes | note |
+|-------------|-------|------|
+| `addw r1, r1, #0x123` | `f201 1123` | op=00000, imm12=0x123 |
+| `subw r1, r1, #0xfff` | `f6a1 71ff` | op=01010, i=1 |
+| `addw r2, r1, #0x123` | `f201 1223` | Rd=2, Rn=1 |
+| `addw r4, r1, #0x800` | `f601 0400` | i=1 path (imm12[11]=1) |
+| `addw sp, sp, #0x100` | `f20d 1d00` | Rn=13 (SP) legal |
+| `subw sp, sp, #0x100` | `f2ad 1d00` | SP form |
+| `addw r12, r0, #8` | `f200 0c08` | high Rd (ip) |
+| `addw r0, pc, #4` | `f20f 0004` | ADR ADD form (Rn=15) |
+| `addw r0, pc, #0x800` | `f60f 0000` | ADR ADD form, i=1 |
+| `subw r0, pc, #4` | `f2af 0004` | ADR SUB form (backward label) |
+
+**gas notes** (verified): the `addw`/`subw` mnemonics always emit the plain-
+binary form, even for a modified-representable constant (`addw r1,r1,#8` →
+`f201 0108`, distinct from `add.w r1,r1,#8` → `f101 0108`). gas **rejects**
+`adds.w`/`subs.w` with a plain-binary constant ("invalid constant after
+fixup") — there is no S bit on the T4 forms. With the `add.w`/`sub.w` mnemonic
+gas prefers the modified-immediate form whenever the constant is
+modified-representable, so the plain-binary form appears only for non-modified
+constants (or with the explicit `addw`/`subw` spelling).
+
 ### Still UNDEF in the 32-bit space (later phase-5 steps)
 
-Plain binary immediate (ADDW/SUBW `0xF2xx`/`F3xx`/`F5xx` non-MOVW), LDR/STR
-single & SP-relative (`.W`), LDM/STM (`.W`), data-processing (shifted
-register), multiply/divide, conditional `B<c>.W` (T3), MSR/MRS/hints/UDF (the
-rest of the branches-&-misc group). The decoder's `default` arm UNDEFs all of
-these.
+Plain binary immediate ops other than ADDW/SUBW/ADR — SSAT/SSAT16, SBFX, BFI/
+BFC, USAT/USAT16 and the unallocated `ir[8:4]` values — LDR/STR single &
+SP-relative (`.W`), LDM/STM (`.W`), data-processing (shifted register),
+multiply/divide, conditional `B<c>.W` (T3), MSR/MRS/hints/UDF (the rest of the
+branches-&-misc group). The decoder's `default` arm UNDEFs all of these.
 
 ## Deferred (later phases)
 
 - Remaining 32-bit (`.W`) encodings — see "32-bit Thumb-2 encodings" above for
   what phase 5 decoded so far (unconditional B/BL `.W`, MOVW/MOVT, modified
-  immediate, LDR literal `.W`) and what is still UNDEF.
-- ADR (PC-relative, `Align(PC,4)` base) — rare; software uses LDR literal.
+  immediate, plain binary immediate ADDW/SUBW + 32-bit ADR, LDR literal `.W`)
+  and what is still UNDEF.
 - Exception model (SVC/BKPT become real exceptions), NVIC, MPU.

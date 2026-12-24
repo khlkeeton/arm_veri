@@ -16,14 +16,16 @@
 //                (hint space executes as NOP, IT-in-IT, B<cond> inside IT,
 //                MOVS-in-IT, ADR T1, CMP T2 UNPREDICTABLE corners, ALU to
 //                PC branches) and the byte-lane steering regression (s13).
-//   Scenarios 20..34: Phase-5 32-bit Thumb-2 — MOVW/MOVT field packing (low
+//   Scenarios 20..38: Phase-5 32-bit Thumb-2 — MOVW/MOVT field packing (low
 //                and high Rd) and their Rd-in-{13,15} UNDEF corners, LDR
 //                (literal) .W forward/backward, the modified-immediate family
 //                (all ten ops with the MOV/MVN/TST/TEQ/CMN/CMP aliases,
 //                ThumbExpandImm_C pattern classes, flag rules, ADD/SUB SP
 //                forms, UNDEF register corners and 32-bit-inside-IT slots),
-//                and the not-yet-decoded .W forms (addw / unallocated op)
-//                staying UNDEF.
+//                the plain-binary-immediate ADDW/SUBW family (imm12 packing,
+//                SP/high-Rd forms and the no-flags rule) and the 32-bit ADR
+//                (ADD and SUB forms), and the unallocated .W ops staying
+//                UNDEF.
 //
 // The m_req bus-master protocol (single-cycle request pulses, no rvalid
 // without a request) is monitored continuously.
@@ -723,13 +725,15 @@ module tb_core;
                          16'h0000, 2, HALT_UNDEF);
 
             // s26: 32-bit encodings not decoded yet stay UNDEF — regression
-            //      guard: the addw shell (plain binary immediate, op=10000,
-            //      f20f 0008; a later step) and the two unallocated modified-
-            //      immediate ops 00101 / 01100 (f0a1 / f181 0008).  (The
-            //      original s26b/s26c guards, f05f/f1a1, are decoded from
-            //      step 3 on and reappear as the s29 flag scenarios.)
-            run_hw_image("s26a addw undef",
-                         16'hF20F, 16'h0008, 16'h0000, 16'h0000,
+            //      guards.  s26a is an unallocated plain-binary op (op=00101,
+            //      ir[9]=1, f250 0008; the addw shell f20f 0008 became the
+            //      32-bit ADR from step 4 on).  s26b/s26c are the two
+            //      unallocated modified-immediate ops 00101 / 01100 (f0a1 /
+            //      f181 0008).  (The original s26b/s26c guards, f05f/f1a1,
+            //      are decoded from step 3 on and reappear as the s29 flag
+            //      scenarios.)
+            run_hw_image("s26a pb op 00101 undef",
+                         16'hF250, 16'h0008, 16'h0000, 16'h0000,
                          16'h0000, 2, HALT_UNDEF);
             run_hw_image("s26b op 00101 undef",
                          16'hF0A1, 16'h0008, 16'h0000, 16'h0000,
@@ -945,6 +949,83 @@ module tb_core;
                          16'hDF00, 5, HALT_SVC);
             chk_reg(1, 32'h0000_0000, "s34b");
             check(u_core.z_flag === 1'b1, "s34b: Z != 1 (S in IT slot)");
+
+            // ---- Phase 5 step 4: data processing (plain binary immediate) --
+            // hw1 = 11110 i op[4:0] Rn with op = ir[8:4] (00000 = Add Wide /
+            // ADDW, 01010 = Subtract Wide / SUBW); hw2 = 0 imm3 Rd imm8;
+            // imm32 = ZeroExtend(imm12), imm12 = i:imm3:imm8.  The T4 forms
+            // carry NO S bit (no flags, no IT restrictions); Rn == 1111
+            // redirects either op to the 32-bit ADR (Align(PC,4) base).
+
+            // s35: ADDW/SUBW arithmetic, imm12 zero-extension and the i bit,
+            //      plus the no-flags rule.  movs r0,#0 sets Z=1; the following
+            //      addw/subw results would flip Z/N if flags were written, so
+            //      Z=1/N=0 at the end proves the T4 forms leave flags alone.
+            clear_rom_head;
+            u_rom.mem[0] = 32'h2000_1000;
+            u_rom.mem[1] = 32'h0000_0009;
+            poke_hw(32'h08, 16'h2000);                          // movs r0,#0 (Z=1)
+            poke_hw(32'h0A, 16'hF200); poke_hw(32'h0C, 16'h0101); // addw r1,r0,#1
+            poke_hw(32'h0E, 16'hF2A0); poke_hw(32'h10, 16'h0201); // subw r2,r0,#1 -> -1
+            poke_hw(32'h12, 16'hF201); poke_hw(32'h14, 16'h1323); // addw r3,r1,#0x123
+            poke_hw(32'h16, 16'hF601); poke_hw(32'h18, 16'h0400); // addw r4,r1,#0x800 (i=1)
+            poke_hw(32'h1A, 16'hF601); poke_hw(32'h1C, 16'h75FF); // addw r5,r1,#0xfff (i=1)
+            poke_hw(32'h1E, 16'hDF00);                          // svc
+            do_reset;
+            run_to_halt(300, ok);
+            check(ok, "s35: no halt within cycle cap");
+            if (ok) begin
+                check(halt_cause === HALT_SVC, "s35: halt cause != SVC");
+                chk_reg(1, 32'h0000_0001, "s35 addw r1,r0,#1");
+                chk_reg(2, 32'hFFFF_FFFF, "s35 subw r2,r0,#1");
+                chk_reg(3, 32'h0000_0124, "s35 addw r3,r1,#0x123");
+                chk_reg(4, 32'h0000_0801, "s35 addw r4,r1,#0x800");
+                chk_reg(5, 32'h0000_1000, "s35 addw r5,r1,#0xfff");
+                check(u_core.z_flag === 1'b1, "s35: Z changed by addw/subw");
+                check(u_core.n_flag === 1'b0, "s35: N changed by addw/subw");
+            end
+
+            // s36: ADDW/SUBW with Rn == SP (legal here, unlike the 16-bit SP
+            //      forms) and high Rd (R8/R12).  SP starts at 0x20001000.
+            clear_rom_head;
+            u_rom.mem[0] = 32'h2000_1000;
+            u_rom.mem[1] = 32'h0000_0009;
+            poke_hw(32'h08, 16'hF20D); poke_hw(32'h0A, 16'h1D00); // addw sp,sp,#0x100
+            poke_hw(32'h0C, 16'hF2AD); poke_hw(32'h0E, 16'h1D00); // subw sp,sp,#0x100
+            poke_hw(32'h10, 16'hF200); poke_hw(32'h12, 16'h0C08); // addw r12,r0,#8
+            poke_hw(32'h14, 16'hF201); poke_hw(32'h16, 16'h0808); // addw r8,r1,#8
+            poke_hw(32'h18, 16'hF2A1); poke_hw(32'h1A, 16'h0108); // subw r1,r1,#8
+            poke_hw(32'h1C, 16'hDF00);                           // svc
+            do_reset;
+            run_to_halt(300, ok);
+            check(ok, "s36: no halt within cycle cap");
+            if (ok) begin
+                check(halt_cause === HALT_SVC, "s36: halt cause != SVC");
+                chk_reg(13, 32'h2000_1000, "s36 addw/subw sp,#0x100");
+                chk_reg(12, 32'h0000_0008, "s36 addw r12,r0,#8");
+                chk_reg(8,  32'h0000_0008, "s36 addw r8,r1,#8");
+                chk_reg(1,  32'hFFFF_FFF8, "s36 subw r1,r1,#8");
+            end
+
+            // s37: 32-bit ADR (ADD form, Rn == 1111): Rd = Align(epc+4,4) +
+            //      imm12.  adr.w r0 at 0x08 (imm=4) -> 0x0C+4 = 0x10;
+            //      adr.w r1 at 0x0C (imm=0x800, i=1) -> 0x10+0x800 = 0x810.
+            //      The target addresses need not hold anything (ADR only
+            //      computes an address).
+            run_hw_image("s37 adr.w add form",
+                         16'hF20F, 16'h0004, 16'hF60F, 16'h0100,
+                         16'hDF00, 5, HALT_SVC);
+            chk_reg(0, 32'h0000_0010, "s37 adr.w r0,+4");
+            chk_reg(1, 32'h0000_0810, "s37 adr.w r1,+0x800");
+
+            // s38: 32-bit ADR (SUB form, op == Subtract Wide with Rn == 1111):
+            //      a backward label.  adr.w r1 at 0x08: base = Align(0x0C,4)
+            //      = 0x0C, imm=4 -> r1 = 0x0C - 4 = 0x08.  gas emits this as
+            //      subw r1,pc,#4 (f2af 0104).
+            run_hw_image("s38 adr.w sub form",
+                         16'hF2AF, 16'h0104, 16'hDF00,
+                         16'h0000, 16'h0000, 3, HALT_SVC);
+            chk_reg(1, 32'h0000_0008, "s38 adr.w r1,-4 (SUB form)");
         end
     endtask
 
