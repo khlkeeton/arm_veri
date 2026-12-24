@@ -1,0 +1,15 @@
+# Test manifest for scripts/run_tests.sh
+#
+# Format (pipe-separated), one test per line:
+#   <kind>|<name>|<spec>|<extras>
+#
+#   kind   U = unit testbench (Verilog only)
+#          S = software test (assembled, run on the SoC testbench)
+#   name   test name (used for build/log file names, TEST_FILTER matching)
+#   spec   U: testbench file        S: assembly source file
+#   extras U: space-separated RTL files to compile with the testbench
+#          S: reserved (empty)
+#
+# Testbenches must print "TEST PASSED" / "TEST FAILED" as their final line.
+
+U|alu|tb/tb_arm_alu.v|rtl/arm_alu.v rtl/arm_shifter.v

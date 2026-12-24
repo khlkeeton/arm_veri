@@ -1,0 +1,31 @@
+# Simulation build output
+build/
+sw/build/
+
+# Waveform dumps
+*.vcd
+*.fst
+*.gtw
+
+# Python
+__pycache__/
+*.pyc
+
+# Downloaded / vendored tooling is never committed.
+# (The Arm GNU toolchain lives outside the repo, e.g. ~/tools/arm/...)
+tools/
+.vendor/
+vendor/
+
+# Editor / OS junk
+*.swp
+*~
+.DS_Store
+Thumbs.db
+
+# Compiled objects from local experiments
+*.o
+*.elf
+*.bin
+*.hex
+!scripts/*.hex

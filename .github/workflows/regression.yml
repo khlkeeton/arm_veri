@@ -1,0 +1,33 @@
+name: regression
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  regression:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            iverilog gcc-arm-none-eabi python3
+
+      - name: Run regression suite
+        run: |
+          chmod +x scripts/*.sh
+          ./scripts/run_tests.sh
+
+      - name: Upload logs and waveforms on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: regression-logs
+          path: |
+            build/logs/
+            *.vcd
+          if-no-files-found: ignore
