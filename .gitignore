@@ -23,6 +23,9 @@ vendor/
 .DS_Store
 Thumbs.db
 
+# OpenCode harness config (local session state, not part of the design)
+opencode.json
+
 # Compiled objects from local experiments
 *.o
 *.elf
