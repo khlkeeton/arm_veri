@@ -128,7 +128,7 @@ log artifacts are uploaded when a test fails.
 | 1 | Barrel shifter + ALU datapath primitives | A2.2, A7.4 | ✅ done |
 | 2 | SoC bus, ROM/SRAM/UART memory system | B3.1 | ✅ done |
 | 3 | CPU core: fetch/decode/execute, 16-bit Thumb subset | A4, A5.2 | ✅ done |
-| 4 | Full 16-bit Thumb instruction set | A5.2, A7 | planned |
+| 4 | Full 16-bit Thumb instruction set | A5.2, A7 | ✅ done |
 | 5 | 32-bit Thumb-2 instruction set | A5.3, A7 | planned |
 | 6 | System level: SCS registers, SysTick, NVIC | B3.2–B3.4 | planned |
 | 7 | Exception model: vectors, stacking, priorities, faults | B1.5, B3 | planned |

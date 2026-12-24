@@ -1,4 +1,4 @@
-# Verified 16-bit Thumb Encodings (Phase 3 reference)
+# Verified 16-bit Thumb Encodings (Phases 3–4 reference)
 
 Ground truth for the `arm_core` decoder. Every encoding below was cross-checked
 two ways:
@@ -101,8 +101,15 @@ non-obvious register-field positions):
 
 - `bits[9:8]=00` → **ADD (reg) T2**: `01000100 DN Rm[6:3] Rdn[2:0]`,
   d = n = {DN, Rdn}, m = Rm. (no flags) — `add r8,r9` = `0x44c8`.
+  **UNDEF corners** (phase 4 audit): `d == 15 && m == 15` (`0x44FF`,
+  "add pc,pc") is UNPREDICTABLE → the core halts with UNDEF. `d == 15` with
+  `m != 15` is a plain branch (ALUWritePC = BranchWritePC in Armv7-M: no
+  interworking check) and must be the last instruction of an IT block.
 - `bits[9:8]=01`, `bit7=0` → **CMP (reg) T2**: `01000101 N Rm[6:3] Rn[2:0]`,
   n = {N, Rn}, m = Rm. (flags)
+  **UNDEF corners** (phase 4 audit): n < 8 && m < 8 (`0x4500`–`0x453F` —
+  T1's job), n == 15, or m == 15 → UNDEF halt. Verified: `cmp r8,r9`
+  (`0x45C8`) is the cheapest valid form (one high operand).
 - `bits[9:8]=10` → **MOV (reg) T1**: `01000110 D Rm[6:3] Rd[2:0]`,
   d = {D, Rd}, m = Rm. (no flags) — `mov r0,r1`=`0x4608`, `mov r8,r9`=`0x46c8`,
   `mov pc,r0`=`0x4687`. This is the *only* MOV encoding that permits a PC
@@ -134,7 +141,7 @@ destination = {bit7, [2:0]}.
 | LDR (imm) SP    | `10011 Rt imm8` | n=13, addr=SP+ZeroExtend(imm8:'00') |
 | STRH (imm)      | `10000 imm5 Rn Rt` | addr=Rn+ZeroExtend(imm5:'0') |
 | LDRH (imm)      | `10001 imm5 Rn Rt` | addr=Rn+ZeroExtend(imm5:'0') |
-| LDR (literal)   | `01001 Rt[10:8] imm8[7:0]` | addr=Align(epc+4,4)+ZeroExtend(imm8:'00') |
+| LDR (literal)   | `01001 Rt[10:8] imm8[7:0]` | addr=Align(epc+4,4)+ZeroExtend(imm8:'00'); range 0..1020 bytes, pool 4-aligned. **Not** imm5 — verified `0x4801`→+4, `0x4803`→+12, `0x4F36`→+216. 32-bit literal form (`0xF8DF` group) is phase 5: core UNDEFs it. |
 
 **Register-offset forms** (`0101 op`): `bits[15:12]=0101`, `op=bits[11:9]`,
 `Rm=bits[8:6]`, `Rn=bits[5:3]`, `Rt=bits[2:0]`. addr = Rn + Rm (LSL #0).
@@ -155,6 +162,21 @@ Immediate-form bytes confirmed by the probe: `str r2,[r3]`=`0x601a`,
 `ldrb`=`0x781a`; with offsets `str [r3,#4]`=`0x605a`, `ldrb [r3,#7]`=`0x79da`,
 `strh [r3,#6]`=`0x80da`, `ldrh [r3,#6]`=`0x88da`; SP forms `str [sp,#12]`=`0x9203`,
 `ldr [sp,#12]`=`0x9a03`; literal `ldr [pc,#8]`=`0x4a02`. All ✓.
+
+## ADR T1 and ADD/SUB SP imm7  (phase 4, verified)
+
+| Instruction | Encoding | Notes |
+|-------------|----------|-------|
+| ADR T1 | `10100 Rd[10:8] imm8[7:0]` (0xA000–0xA7FF) | Rd = Align(epc+4,4) + ZeroExtend(imm8:'00'). **Rd is 3 bits** — r0–r7 only, never PC (gas rejects `adr r15`). Range 0..1020, step 4. |
+| ADD SP imm7 | `1011000 0 imm7[6:0]` (0xB000–0xB07F) | SP += imm7*4. No flags. `add sp,#8`=`0xB002`, `#124`=`0xB01F`. |
+| SUB SP imm7 | `1011000 1 imm7[6:0]` (0xB080–0xB0FF) | SP -= imm7*4. No flags. `sub sp,#4`=`0xB081`, `#128`=`0xB0A0`. |
+
+gas ADR quirks (verified): under `.code 16` gas only emits the 16-bit ADR when
+the label offset is a **multiple of 4** from Align(PC+4,4) — otherwise it
+silently falls back to 32-bit `addw`. `.code 32` switches to ARM mode (errors
+on cortex-m3), so it cannot be used to revert; `.force_thumb` restores mixed
+assembly afterwards. `sw/tests/coverage16.s` block [8] uses the
+4-aligned-target trick (`imm8 = 0` → `0xA000`).
 
 ## Stack / multiple  (verified)
 
@@ -187,7 +209,8 @@ cond codes (Table A7-1): `0000` EQ, `0001` NE, `0010` CS/HS, `0011` CC/LO,
 
 | Instruction | Encoding | Notes |
 |-------------|----------|-------|
-| IT | `10111111 firstcond[7:4] mask[3:0]` | mask!=0, firstcond!=1111. ITSTATE=firstcond:mask |
+| IT | `10111111 firstcond[7:4] mask[3:0]` | mask!=0, firstcond!=1111. ITSTATE=firstcond:mask. Up to 3 mask chars (`ITxyz` = 4-instruction block: first + 3 slots); gas rejects 4-char masks. `iteee eq`=`0xBF0F` (mask 1111), `ite eq`=`0xBF0C`, `itete eq`=`0xBF0B`. UAL bodies need explicit per-slot conditions (`moveq`/`movne`). |
+| CPS (0xB660–0xB67F) | — | **stays UNDEF** until phase 8 (no exception model yet); deliberate deferral, see rtl/arm_core.v comment. |
 | Hints (NOP/WFI/WFE/SEV/YIELD/…) | `10111111 xxxx xxxx` (0xBF00-0xBFFF) | **the whole hint space executes as NOP** in this core — including unallocated encodings (no exception model / no wakeup sources yet) |
 | NOP | `1011111100000000` (0xBF00) | hint |
 | SVC | `11011111 imm8[7:0]` | Supervisor Call (phase 3: halts with HALT_SVC) |

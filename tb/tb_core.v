@@ -11,10 +11,11 @@
 //                SP-relative, PUSH/POP, STM/LDM writeback, IT block, MUL,
 //                CBZ/CBNZ, BX/BLX round trips, SVC halt, plus register/flag
 //                and SRAM checkpoint inspection.
-//   Scenarios 2..10: tiny poked images covering every halt cause (SVC, BKPT,
-//                UDF, UNDEF, PCFAULT, BUSERR) and the Phase-3 decoder rules
+//   Scenarios 2..18: tiny poked images covering every halt cause (SVC, BKPT,
+//                UDF, UNDEF, PCFAULT, BUSERR), the Phase-3/4 decoder rules
 //                (hint space executes as NOP, IT-in-IT, B<cond> inside IT,
-//                MOVS-in-IT).
+//                MOVS-in-IT, ADR T1, CMP T2 UNPREDICTABLE corners, ALU to
+//                PC branches) and the byte-lane steering regression (s13).
 //
 // The m_req bus-master protocol (single-cycle request pulses, no rvalid
 // without a request) is monitored continuously.
@@ -147,7 +148,7 @@ module tb_core;
                      HALT_SVC    = 3'b001,
                      HALT_BKPT   = 3'b010,
                      HALT_UDF    = 3'b011,
-                     HALT_PCFULT = 3'b100,
+                     HALT_PCFAULT = 3'b100,
                      HALT_UNDEF  = 3'b101,
                      HALT_BUSERR = 3'b110;
 
@@ -364,7 +365,7 @@ module tb_core;
         end
 
         // ==============================================================
-        // Scenarios 2..12: halt causes and Phase-3 decoder rules.
+        // Scenarios 2..18: halt causes, Phase-3/4 decoder rules, lanes.
         // ==============================================================
         run_small_scenarios;
 
@@ -459,12 +460,12 @@ module tb_core;
             // s7: BX to an even address -> PCFAULT (BXWritePC)
             run_hw_image("s7  bx pc fault",
                          16'h2000, 16'h4700,
-                         16'h0000, 16'h0000, 16'h0000, 2, HALT_PCFULT);
+                         16'h0000, 16'h0000, 16'h0000, 2, HALT_PCFAULT);
             // s8: POP with PC loaded from a zeroed stack word -> PCFAULT
             //     (movs r0,#2; push {r0}; pop {r0,pc} -> pc = 0)
             run_hw_image("s8  pop pc fault",
                          16'h2002, 16'hB401, 16'hBD01,
-                         16'h0000, 16'h0000, 3, HALT_PCFULT);
+                         16'h0000, 16'h0000, 3, HALT_PCFAULT);
             // s9: read of unmapped 0x80000000 -> BUSERR
             //     (movs r0,#1; lsls r0,#31; ldr r1,[r0])
             run_hw_image("s9  bus error",
@@ -539,6 +540,88 @@ module tb_core;
                 chk_reg(4, 32'h0000_3434, "s13");
                 chk_reg(5, 32'h0000_0034, "s13");
                 chk_reg(6, 32'h0000_3434, "s13");
+            end
+
+            // s14: ADR T1 (hand-assembled — gas lowers adr to 32-bit ADD.W,
+            //      so the encodings come from docs/ENCODINGS.md).
+            //      adr r0, #8 at 0x08 -> Align(0x08+4,4)+8 = 0x14;
+            //      adr r7, #0 at 0x0A -> Align(0x0C,4)+0 = 0x0C.
+            //      (Rd is 3 bits: 111 is r7, NOT pc.) svc proves flow.
+            run_hw_image("s14 adr t1",
+                         16'hA002, 16'hA700, 16'hDF00,
+                         16'h0000, 16'h0000, 3, HALT_SVC);
+            checks = checks + 1;
+            if (u_core.regs[0] !== 32'h0000_0014) begin
+                errors = errors + 1;
+                $display("tb_core: FAIL: s14: r0 = %08x, expected 0x14",
+                         u_core.regs[0]);
+            end
+            if (u_core.regs[7] !== 32'h0000_000C) begin
+                errors = errors + 1;
+                $display("tb_core: FAIL: s14: r7 = %08x, expected 0x0C",
+                         u_core.regs[7]);
+            end
+
+            // s15: CMP (reg) T2 UNPREDICTABLE corners -> UNDEF:
+            //      both operands low (0x4508 = "cmp r0,r1" — T1's job),
+            //      n==15 (0x45C7), m==15 (0x457F).
+            run_hw_image("s15a cmp-t2 both-low",
+                         16'h4508, 16'h0000, 16'h0000, 16'h0000, 16'h0000,
+                         1, HALT_UNDEF);
+            run_hw_image("s15b cmp-t2 n==15",
+                         16'h45C7, 16'h0000, 16'h0000, 16'h0000, 16'h0000,
+                         1, HALT_UNDEF);
+            run_hw_image("s15c cmp-t2 m==15",
+                         16'h457F, 16'h0000, 16'h0000, 16'h0000, 16'h0000,
+                         1, HALT_UNDEF);
+
+            // s16: ADD (reg) T2 with d==15 && m==15 -> UNDEF (0x44FF).
+            run_hw_image("s16 add pc,pc",
+                         16'h44FF, 16'h0000, 16'h0000, 16'h0000, 16'h0000,
+                         1, HALT_UNDEF);
+
+            // s17: ADD (reg) T2 to PC branches (ALUWritePC — a plain branch
+            //      in Armv7-M, no interworking check): "add pc, r0" at 0x0A
+            //      with r0=2 -> (0x0A+4)+2 = 0x10. UDF at 0x0C traps a
+            //      failed branch; SVC at 0x10 proves the branch happened.
+            run_hw_image("s17 add pc,r0",
+                         16'h2002, 16'h4487, 16'hDE00,
+                         16'h0000, 16'hDF00, 5, HALT_SVC);
+
+            // s18: CMP (reg) T2 valid (one high operand): r8=0 (reset),
+            //      r9=1 (movs r0,#1; mov r9,r0); "cmp r8,r9" -> 0-1:
+            //      N=1 Z=0 C=0 V=0.
+            run_hw_image("s18 cmp-t2 valid",
+                         16'h2001, 16'h4681, 16'h45C8, 16'hDF00,
+                         16'h0000, 4, HALT_SVC);
+            checks = checks + 1;
+            if (u_core.n_flag !== 1'b1 || u_core.z_flag !== 1'b0 ||
+                u_core.c_flag !== 1'b0 || u_core.v_flag !== 1'b0) begin
+                errors = errors + 1;
+                $display("tb_core: FAIL: s18: NVCC=%b%b%b%b expected 1000",
+                         u_core.n_flag, u_core.z_flag,
+                         u_core.c_flag, u_core.v_flag);
+            end
+
+            // s19: POP {pc} LoadWritePC success path (regression for the
+            //      S_BT_W deadlock: the bit0==1 branch used to skip the
+            //      state transition). push 0x11 (odd -> Thumb), pop {pc}
+            //      must branch to 0x10; SVC there proves it, and SP must
+            //      be restored. A fall-through to the SVC at 0x0E would
+            //      leave dbg_pc at 0x0E.
+            run_hw_image("s19 pop pc return",
+                         16'h2011, 16'hB401, 16'hBD00, 16'hDF00,
+                         16'hDF00, 5, HALT_SVC);
+            checks = checks + 1;
+            if (dbg_pc !== 32'h0000_0010) begin
+                errors = errors + 1;
+                $display("tb_core: FAIL: s19: pc = %08x, expected 0x10",
+                          dbg_pc);
+            end
+            if (u_core.regs[13] !== 32'h2000_1000) begin
+                errors = errors + 1;
+                $display("tb_core: FAIL: s19: sp = %08x, expected 0x20001000",
+                          u_core.regs[13]);
             end
         end
     endtask

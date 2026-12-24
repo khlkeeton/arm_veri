@@ -30,8 +30,8 @@
 //
 // PC-write semantics (§A7.7):
 //   * MOV/ADD with d==15 -> ALUWritePC: PC = result & ~1, no flags, no fault.
-//   * BX / BLX            -> BXWritePC:  target bit[0]==0 halts (HALT_PCFULT).
-//   * POP / LDM with PC   -> LoadWritePC: bit[0]==0 halts (HALT_PCFULT).
+//   * BX / BLX            -> BXWritePC:  target bit[0]==0 halts (HALT_PCFAULT).
+//   * POP / LDM with PC   -> LoadWritePC: bit[0]==0 halts (HALT_PCFAULT).
 //   * B / B<cond> / CBZ / CBNZ branch to the computed (even) target directly.
 //
 // Deliberate Phase-3 simplifications (documented deviations):
@@ -85,7 +85,7 @@ module arm_core (
                      HALT_SVC    = 3'b001,
                      HALT_BKPT   = 3'b010,
                      HALT_UDF    = 3'b011,
-                     HALT_PCFULT = 3'b100,   // BX/POP/LDM PC target bit[0]==0
+                     HALT_PCFAULT = 3'b100,   // BX/POP/LDM PC target bit[0]==0
                      HALT_UNDEF  = 3'b101,   // undefined / reserved encoding
                      HALT_BUSERR = 3'b110;   // bus error response
 
@@ -151,7 +151,7 @@ module arm_core (
     reg  [2:0]  cls;              // instruction class
     reg  [3:0]  d_rd;             // destination register index (writes)
     reg         d_wr_en;          // 1: write d_rd (register-writing instrs)
-    reg  [1:0]  d_op1_sel;        // 0: ra_data  1: zero  2: ones
+    reg  [1:0]  d_op1_sel;        // 0: ra_data  1: zero  2: ones  3: Align(PC,4)
     reg         d_op2_imm;        // 1: op2 = d_imm  0: op2 = rb_data
     reg  [31:0] d_imm;            // immediate operand (zero/sign extended)
     reg  [3:0]  d_rm;             // shift-amount / offset register (shift_reg)
@@ -203,6 +203,7 @@ module arm_core (
     // =========================================================================
     wire [31:0] alu_op1 = (d_op1_sel == 2'd1) ? 32'd0 :
                           (d_op1_sel == 2'd2) ? 32'hFFFF_FFFF :
+                          (d_op1_sel == 2'd3) ? pc_aln :            // ADR
                           ra_data;
     wire [31:0] alu_op2 = d_op2_imm ? d_imm : rb_data;
 
@@ -686,25 +687,36 @@ module arm_core (
                 case (ir[9:7])
                 3'b000, 3'b001: begin
                     // ADD (reg) T2: d = {ir[7], ir[2:0]}, m = ir[6:3], no flags.
-                    // SP operands are the ADD (SP plus register) forms — same
-                    // additive semantics, so no special casing needed.
+                    // Patterns with d==13 or m==13 are redirected by the spec
+                    // to ADD (SP plus register) — identical additive result,
+                    // so no special casing needed. UNPREDICTABLE -> UNDEF:
+                    //   d==15 in a non-last IT slot; d==15 && m==15.
                     rd_a     = {ir[7], ir[2:0]};
                     rd_b     = ir[6:3];
                     d_alu_op = ALU_ADD;
                     d_rd     = {ir[7], ir[2:0]};
                     d_wr_en  = 1'b1;
                     if ({ir[7], ir[2:0]} == 4'd15) begin
-                        d_pc_write = 1'b1;           // ALUWritePC
-                        if (in_it && !last_in_it) cls = CLS_UNDEF;
+                        d_pc_write = 1'b1;           // ALUWritePC (plain branch)
+                        if ((in_it && !last_in_it) || ir[6:3] == 4'd15)
+                            cls = CLS_UNDEF;
                     end
                 end
                 3'b010, 3'b011: begin
-                    // CMP (reg) T2: n = {ir[7], ir[2:0]}, m = ir[6:3], flags
-                    rd_a     = {ir[7], ir[2:0]};
-                    rd_b     = ir[6:3];
-                    d_alu_op = ALU_SUB;
-                    d_setflags = 1'b1;
-                    d_wN = 1'b1; d_wZ = 1'b1; d_wC = 1'b1; d_wV = 1'b1;
+                    // CMP (reg) T2: n = {ir[7], ir[2:0]}, m = ir[6:3], flags.
+                    // Spec: UNPREDICTABLE (-> UNDEF) when n<8 && m<8 (both
+                    // operands low — that is CMP T1's job), n==15, or m==15.
+                    if ((ir[7] == 1'b0 && ir[6] == 1'b0) ||
+                        ({ir[7], ir[2:0]} == 4'd15) ||
+                        (ir[6:3] == 4'd15)) begin
+                        cls = CLS_UNDEF;
+                    end else begin
+                        rd_a     = {ir[7], ir[2:0]};
+                        rd_b     = ir[6:3];
+                        d_alu_op = ALU_SUB;
+                        d_setflags = 1'b1;
+                        d_wN = 1'b1; d_wZ = 1'b1; d_wC = 1'b1; d_wV = 1'b1;
+                    end
                 end
                 3'b100, 3'b101: begin
                     // MOV (reg) T1: d = {ir[7], ir[2:0]}, m = ir[6:3], no flags
@@ -864,10 +876,19 @@ module arm_core (
             d_ls_rt = {1'b0, ir[10:8]};
         end
         // ====================================================================
-        // 10100 — ADR (16-bit): deferred (gas emits 32-bit ADD.W instead)
+        // 10100 — ADR (T1): Rd = Align(epc+4,4) + ZeroExtend(imm8:'00')
+        //         Fields: Rd=[10:8], imm8=[7:0] (LDR-literal field order).
+        //         Rd is 3 bits (r0-r7) — PC/SP can never be destinations in
+        //         T1. No flags; no IT restrictions. gas always lowers adr
+        //         to 32-bit ADD.W, so software tests hand-assemble this.
         // ====================================================================
         5'b10100: begin
-            cls = CLS_UNDEF;
+            d_op1_sel  = 2'd3;                  // Align(PC,4)
+            d_op2_imm  = 1'b1;
+            d_imm      = {ir[7:0], 2'b00};
+            d_alu_op   = ALU_ADD;
+            d_rd       = {1'b0, ir[10:8]};
+            d_wr_en    = 1'b1;
         end
         // ====================================================================
         // 10101 — ADD (SP plus imm8): Rd = SP + imm8*4, no flags
@@ -926,7 +947,10 @@ module arm_core (
                     cls = CLS_BT;
                 end
             end
-            default: cls = CLS_UNDEF;            // 110 / 111 (0xB6/0xB7): reserved
+            default: cls = CLS_UNDEF;            // 110 / 111 (0xB6/0xB7):
+                // 0xB660-0xB67F is CPS — a phase-8 system instruction
+                // (needs the PRIMASK/BASEPRI model), UNDEF until then;
+                // every other 0xB6/0xB7 encoding is unallocated (Table A5-6).
             endcase
         end
         // ====================================================================
@@ -1222,7 +1246,7 @@ module arm_core (
                                 if (d_br_target[0])
                                     regs[15] <= {d_br_target[31:1], 1'b0};
                                 else begin
-                                    halt_cause_r <= HALT_PCFULT;
+                                    halt_cause_r <= HALT_PCFAULT;
                                     nxt = S_HALT;
                                 end
                             end
@@ -1232,7 +1256,7 @@ module arm_core (
                                 if (d_br_target[0])
                                     regs[15] <= {d_br_target[31:1], 1'b0};
                                 else begin
-                                    halt_cause_r <= HALT_PCFULT;
+                                    halt_cause_r <= HALT_PCFAULT;
                                     nxt = S_HALT;
                                 end
                             end
@@ -1274,7 +1298,7 @@ module arm_core (
                         if (ld_ext[0])
                             regs[15] <= {ld_ext[31:1], 1'b0};
                         else begin
-                            halt_cause_r <= HALT_PCFULT;
+                            halt_cause_r <= HALT_PCFAULT;
                             state <= S_HALT;
                         end
                     end else begin
@@ -1359,10 +1383,11 @@ module arm_core (
                         state <= S_HALT;
                     end else if (!d_bt_store && (bt_cur_reg == 4'd15)) begin
                         // LoadWritePC (POP/LDM with PC in the list)
-                        if (m_rdata[0])
+                        if (m_rdata[0]) begin
                             regs[15] <= {m_rdata[31:1], 1'b0};
-                        else begin
-                            halt_cause_r <= HALT_PCFULT;
+                            state    <= S_BT_WB;   // PC is the last list bit
+                        end else begin
+                            halt_cause_r <= HALT_PCFAULT;
                             state <= S_HALT;
                         end
                     end else begin

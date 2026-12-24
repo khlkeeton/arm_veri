@@ -19,3 +19,4 @@ S|smoke|sw/tests/smoke.s|
 S|alu_flags|sw/tests/alu_flags.s|
 S|mem_ops|sw/tests/mem_ops.s|
 S|ctrl_flow|sw/tests/ctrl_flow.s|
+S|coverage16|sw/tests/coverage16.s|

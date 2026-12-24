@@ -149,7 +149,7 @@ module tb_soc;
                      HALT_SVC    = 3'b001,
                      HALT_BKPT   = 3'b010,
                      HALT_UDF    = 3'b011,
-                     HALT_PCFULT = 3'b100,
+                     HALT_PCFAULT = 3'b100,
                      HALT_UNDEF  = 3'b101,
                      HALT_BUSERR = 3'b110;
 
@@ -180,7 +180,7 @@ module tb_soc;
                 HALT_SVC:    cause_name = "SVC";
                 HALT_BKPT:   cause_name = "BKPT";
                 HALT_UDF:    cause_name = "UDF";
-                HALT_PCFULT: cause_name = "PCFAULT";
+                HALT_PCFAULT: cause_name = "PCFAULT";
                 HALT_UNDEF:  cause_name = "UNDEF";
                 HALT_BUSERR: cause_name = "BUSERR";
                 default:     cause_name = "???";
