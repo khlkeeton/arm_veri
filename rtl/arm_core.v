@@ -2,7 +2,8 @@
 // arm_core.v
 //
 // Multi-cycle ARMv7-M (Cortex-M0-style) CPU core — Phase 3: the 16-bit Thumb
-// instruction subset.
+// instruction subset, extended in Phase 5 with the first 32-bit Thumb-2 (.W)
+// encodings (B/BL, MOVW/MOVT, LDR literal).
 //
 // Ground truth: docs/ENCODINGS.md (every encoding cross-checked against
 // DDI0403E.e §A5.2/§A7.7 and arm-none-eabi-as 13.2.Rel1), plus the spec
@@ -16,7 +17,10 @@
 //   * Loads/stores: LDR/STR/LDRH/STRH/LDRB/STRB/LDRSB/LDRSH — immediate,
 //     SP-relative, register-offset and PC-relative (literal) forms.
 //   * Stack/multiple: PUSH, POP, STM, LDM (T1 forms).
-//   * Branches: B, B<cond>, CBZ, CBNZ, BX, BLX (reg), MOV/ADD-to-PC.
+//   * Branches: B, B<cond>, CBZ, CBNZ, BX, BLX (reg), MOV/ADD-to-PC;
+//     32-bit unconditional B/BL .W (Phase 5).
+//   * 32-bit Thumb-2 (.W, Phase 5, partial): MOVW/MOVT and LDR (literal) .W;
+//     every other 32-bit encoding halts UNDEFINED until a later step.
 //   * IT blocks: full ITSTATE semantics; B<cond> uses its own condition field,
 //     every other instruction in a block uses IT[7:4] (CurrentCond(), §A7.3.1).
 //   * Reset: architectural vector fetch — SP from 0x00000000, PC from
@@ -27,6 +31,9 @@
 //   * Reading R15 as an operand sees regs[15]+2 == epc+4 (Thumb PC-read rule).
 //   * Branch base is epc+4; literal-load base is Align(epc+4, 4).
 //   * BLX sets LR = regs[15]<31:1>:'1' == (epc+2)|1 (the return address).
+//   * 32-bit instructions: regs[15] is advanced only once (epc+2) across both
+//     halfword fetches; a sticky was32 flag makes the NEXT fetch start at
+//     epc+4 (it is cleared by anything that redirects PC).
 //
 // PC-write semantics (§A7.7):
 //   * MOV/ADD with d==15 -> ALUWritePC: PC = result & ~1, no flags, no fault.
@@ -34,11 +41,12 @@
 //   * POP / LDM with PC   -> LoadWritePC: bit[0]==0 halts (HALT_PCFAULT).
 //   * B / B<cond> / CBZ / CBNZ branch to the computed (even) target directly.
 //
-// Deliberate Phase-3 simplifications (documented deviations):
-//   * 32-bit (.W) encodings, ADR, MPU, NVIC and the exception model are later
-//     phases. SVC/BKPT/UDF and UNDEFINED/reserved encodings latch a halt cause
-//     and stop the core (observable via halted/halt_cause) instead of raising
-//     an exception. Bus errors halt with HALT_BUSERR (BusFault is phase 6/7).
+// Deliberate simplifications (documented deviations):
+//   * Most 32-bit (.W) encodings (see docs/ENCODINGS.md for the decoded set),
+//     MPU, NVIC and the exception model are later phases. SVC/BKPT/UDF and
+//     UNDEFINED/reserved encodings latch a halt cause and stop the core
+//     (observable via halted/halt_cause) instead of raising an exception. Bus
+//     errors halt with HALT_BUSERR (BusFault is phase 6/7).
 //   * APSR.Q (saturation) is tied 0; no instruction in this subset sets it.
 //   * STMEA-with-base-not-lowest-in-list stores the base register's OLD value
 //     (architecturally UNKNOWN; deterministic choice).
@@ -155,6 +163,15 @@ module arm_core (
     // (16-bit decodes never read it).
     reg  [15:0] ir2_r;
     wire [15:0] ir2 = ir2_r;
+    // Set by S_FETCH_W when the instruction just sampled is 32 bits, so the
+    // NEXT fetch skips the halfword that is already in ir2.  regs[15] is only
+    // ever advanced once (epc+2) for a 32-bit instruction, so without this
+    // flag the second halfword would be re-fetched and executed as the
+    // following instruction.  Cleared whenever an instruction redirects PC
+    // (branch taken, ALUWritePC, LoadWritePC, POP into PC): the new stream is
+    // a fresh instruction sequence starting at the target.
+    reg         was32_r;
+    wire        was32 = was32_r;
 
     // Halfword currently presented by the bus (lane-select per §A3.3), and the
     // 32-bit dispatch predicate on it (DDI0403E.e §A5.1: hw1[15:11] in
@@ -171,6 +188,12 @@ module arm_core (
     wire [24:0] br32_imm25 = {ir[10], ~(ir2[13] ^ ir[10]), ~(ir2[11] ^ ir[10]),
                               ir[9:0], ir2[10:0], 1'b0};
     wire [31:0] br32_imm   = {{7{br32_imm25[24]}}, br32_imm25};
+
+    // 32-bit MOVW / MOVT immediate (DDI0403E.e A7.7.76 encoding T3, A7.7.79):
+    //   imm16 = imm4:i:imm3:imm8 = ir[3:0] : ir[10] : ir2[14:12] : ir2[7:0].
+    // MOVW writes ZeroExtend(imm16); MOVT writes imm16 to Rd<31:16 and leaves
+    // Rd<15:0> unchanged.
+    wire [15:0] mov_imm16 = {ir[3:0], ir[10], ir2[14:12], ir2[7:0]};
 
     // ---- decoded ALU / operand control (combinational, from ir) ----
     reg  [2:0]  cls;              // instruction class
@@ -192,7 +215,8 @@ module arm_core (
                                   // 0x44xx/0x46xx, d = {ir[7],ir[2:0]}) can
                                   // encode d==15; every 3-bit Rd form
                                   // addresses r0-r7 only, never PC.
-    reg  [1:0]  d_res_cls;        // writeback result source: 0 ALU, 1 MUL, 2 EXT
+    reg  [2:0]  d_res_cls;        // writeback result source: 0 ALU, 1 MUL, 2 EXT,
+                                  // 3 MOVW imm16, 4 MOVT {imm16, old[15:0]}
     reg  [2:0]  d_ext_op;         // extend/reverse select (d_res_cls==2)
     // ---- load/store control ----
     reg  [1:0]  d_ls_size;        // 00 word, 01 half, 10 byte
@@ -280,8 +304,10 @@ module arm_core (
                              ext_revsh;
 
     // Execute-cycle writeback result.
-    wire [31:0] exec_result = (d_res_cls == 2'd1) ? mul_result :
-                              (d_res_cls == 2'd2) ? ext_result :
+    wire [31:0] exec_result = (d_res_cls == 3'd1) ? mul_result :
+                              (d_res_cls == 3'd2) ? ext_result :
+                              (d_res_cls == 3'd3) ? {16'd0, mov_imm16} :
+                              (d_res_cls == 3'd4) ? {mov_imm16, ra_data[15:0]} :
                               alu_result;
 
     // Load/store address: base + offset (register offset uses rb_data = Rm).
@@ -409,7 +435,7 @@ module arm_core (
         d_wC         = 1'b0;
         d_wV         = 1'b0;
         d_pc_write   = 1'b0;
-        d_res_cls    = 2'd0;
+        d_res_cls    = 3'd0;
         d_ext_op     = 3'd0;
         rd_a         = 4'd0;
         rd_b         = 4'd0;
@@ -687,7 +713,7 @@ module arm_core (
                     d_mul_b  = ir[2:0];
                     d_rd     = ir[2:0];
                     d_wr_en  = 1'b1;
-                    d_res_cls = 2'd1;
+                    d_res_cls = 3'd1;
                     d_setflags = !in_it;
                     d_wN = 1'b1; d_wZ = 1'b1;        // C/V unchanged
                 end
@@ -953,7 +979,7 @@ module arm_core (
                 rd_b = ir[5:3];
                 d_rd = {1'b0, ir[2:0]};
                 d_wr_en = 1'b1;
-                d_res_cls = 2'd2;
+                d_res_cls = 3'd2;
                 case (ir[7:6])
                     2'b00:   d_ext_op = 3'd1;    // SXTH
                     2'b01:   d_ext_op = 3'd0;    // SXTB
@@ -998,7 +1024,7 @@ module arm_core (
                 rd_b = ir[5:3];
                 d_rd = {1'b0, ir[2:0]};
                 d_wr_en = 1'b1;
-                d_res_cls = 2'd2;
+                d_res_cls = 3'd2;
                 case (ir[7:6])
                     2'b00:   d_ext_op = 3'd4;    // REV
                     2'b01:   d_ext_op = 3'd5;    // REV16
@@ -1106,11 +1132,16 @@ module arm_core (
         // ====================================================================
         // 11101..11111 — 32-bit (.W) encodings (DDI0403E.e §A5.3)
         //
-        // Phase 5 step 1 decodes only the unconditional B/BL .W of the
-        // "Branches and miscellaneous control" group (op1 = 10, i.e.
-        // ir[15:11]==11110, branch sub-class flagged by ir2[15]). Every other
-        // 32-bit encoding stays UNDEFINED until a later phase (modified
-        // immediate, plain binary immediate, LDR literal, LDM/STM, ...).
+        // Phase 5 decodes so far:
+        //   * unconditional B/BL .W — "Branches and miscellaneous control"
+        //     group (ir[15:11]==11110, branch sub-class flagged by ir2[15])
+        //   * MOVW (MOV immediate T3) / MOVT — ir[15:11]==11110 with
+        //     ir[9:4]==100100 (MOVW) / 101100 (MOVT); hw2 = 0 imm3 Rd imm8
+        //   * LDR (literal) .W — ir[15:11]==11111, ir[10:8]==000, ir[7]=U,
+        //     ir[6:4]==101, ir[3:0]==1111; hw2 = Rt imm12
+        // Every other 32-bit encoding stays UNDEFINED until a later phase
+        // (modified immediate, plain binary immediate, LDM/STM,
+        // multiply/divide, ...).
         // ====================================================================
         default: begin
             if (ir[15:11] == 5'b11110 && ir2[15] == 1'b1) begin
@@ -1129,6 +1160,44 @@ module arm_core (
                     d_br_target = pc_op + br32_imm;
                     d_br_taken  = 1'b1;
                 end
+            end else if (ir[15:11] == 5'b11110 && ir[9:4] == 6'b100100) begin
+                // MOVW (MOV immediate T3): Rd = ZeroExtend(imm4:i:imm3:imm8).
+                // hw2[15] is fixed 0 (ir2[15]==1 was taken by the branch arm
+                // above).  d IN {13,15} is UNPREDICTABLE -> UNDEF.
+                if (ir2[11:8] == 4'd13 || ir2[11:8] == 4'd15) begin
+                    cls = CLS_UNDEF;
+                end else begin
+                    cls       = CLS_ALU;
+                    d_rd      = ir2[11:8];
+                    rd_a      = ir2[11:8];
+                    d_wr_en   = 1'b1;
+                    d_res_cls = 3'd3;
+                end
+            end else if (ir[15:11] == 5'b11110 && ir[9:4] == 6'b101100) begin
+                // MOVT: Rd<31:16> = imm4:i:imm3:imm8, Rd<15:0> unchanged.
+                // d IN {13,15} is UNPREDICTABLE -> UNDEF.
+                if (ir2[11:8] == 4'd13 || ir2[11:8] == 4'd15) begin
+                    cls = CLS_UNDEF;
+                end else begin
+                    cls       = CLS_ALU;
+                    d_rd      = ir2[11:8];
+                    rd_a      = ir2[11:8];
+                    d_wr_en   = 1'b1;
+                    d_res_cls = 3'd4;
+                end
+            end else if (ir[15:11] == 5'b11111 && ir[10:8] == 3'b000 &&
+                         ir[6:4] == 3'b101 && ir[3:0] == 4'b1111) begin
+                // LDR (literal) .W: hw1 = 11111 000 U 101 1111, hw2 = Rt imm12.
+                // address = Align(PC,4) + imm32 (U=1) or - imm32 (U=0),
+                // imm32 = ZeroExtend(imm12).  Rt==15 takes the existing
+                // LoadWritePC path in S_LDR_W.  (The Rt==PC-in-non-last-IT-slot
+                // UNPREDICTABLE corner is not gated, matching the 16-bit T1
+                // arm.)
+                cls          = CLS_LDR;
+                d_ls_literal = 1'b1;
+                d_ls_rt      = {1'b0, ir2[15:12]};
+                d_imm        = ir[7] ? {20'd0, ir2[11:0]}
+                                     : (32'd0 - {20'd0, ir2[11:0]});
             end else begin
                 cls = CLS_UNDEF;
             end
@@ -1169,6 +1238,7 @@ module arm_core (
             // leaves R0-R12 UNKNOWN; R13/R15 come from the vector fetch).
             for (bi = 0; bi < 16; bi = bi + 1)
                 regs[bi] <= 32'd0;
+            was32_r <= 1'b0;
         end else begin
             case (state)
             // ---- reset: architectural vector fetch ----
@@ -1211,12 +1281,17 @@ module arm_core (
                 end
             end
             // ---- fetch ----
+            // was32: the instruction just executed was 32 bits, so regs[15]
+            // still points at its SECOND halfword (epc_prev+2) and the next
+            // instruction lives at regs[15]+2.  Advance and fetch there.
             S_FETCH: begin
                 m_req  <= 1'b1;
-                m_addr <= regs[15];
+                m_addr <= was32 ? regs[15] + 32'd2 : regs[15];
                 m_we   <= 1'b0;
                 m_strb <= 4'b0000;
-                epc_r  <= regs[15];
+                epc_r  <= was32 ? regs[15] + 32'd2 : regs[15];
+                if (was32)
+                    regs[15] <= regs[15] + 32'd2;
                 state  <= S_FETCH_W;
             end
             S_FETCH_W: begin
@@ -1234,6 +1309,9 @@ module arm_core (
                         // 32-bit instruction: fetch the second halfword next
                         // (at epc+2). regs[15] is NOT advanced again, so the
                         // execute-time PC view stays epc+2 (PC-read = epc+4).
+                        // was32 tells the NEXT S_FETCH to skip the halfword
+                        // already captured in ir2 (unless PC is redirected).
+                        was32_r <= fetch_is32;
                         state   <= fetch_is32 ? S_FETCH2 : S_DEC;
                     end
                 end
@@ -1311,6 +1389,9 @@ module arm_core (
                         itstate <= ir[7:0];       // ITSTATE <= firstcond:mask
                     end else if (!d_nop && (d_br_kind != 3'd0)) begin
                         if (d_br_taken) begin
+                            // PC redirected: the new stream is a fresh
+                            // sequence, so drop the 32-bit skip flag.
+                            was32_r <= 1'b0;
                             case (d_br_kind)
                             3'd1, 3'd2, 3'd3:
                                 regs[15] <= d_br_target;
@@ -1348,9 +1429,10 @@ module arm_core (
                         end
                     end else begin
                         if (d_wr_en) begin
-                            if (d_pc_write)
+                            if (d_pc_write) begin
                                 regs[15] <= {exec_result[31:1], 1'b0}; // ALUWritePC
-                            else
+                                was32_r <= 1'b0;   // PC redirected
+                            end else
                                 regs[d_rd] <= exec_result;
                         end
                         if (d_setflags && !d_pc_write) begin
@@ -1379,8 +1461,11 @@ module arm_core (
                         state <= S_HALT;
                     end else if (d_ls_rt == 4'd15) begin
                         // LoadWritePC (e.g. LDR literal into PC)
-                        if (ld_ext[0])
+                        if (ld_ext[0]) begin
                             regs[15] <= {ld_ext[31:1], 1'b0};
+                            was32_r  <= 1'b0;      // PC redirected
+                            state    <= S_FETCH;
+                        end
                         else begin
                             halt_cause_r <= HALT_PCFAULT;
                             state <= S_HALT;
@@ -1469,6 +1554,7 @@ module arm_core (
                         // LoadWritePC (POP/LDM with PC in the list)
                         if (m_rdata[0]) begin
                             regs[15] <= {m_rdata[31:1], 1'b0};
+                            was32_r  <= 1'b0;      // PC redirected
                             state    <= S_BT_WB;   // PC is the last list bit
                         end else begin
                             halt_cause_r <= HALT_PCFAULT;

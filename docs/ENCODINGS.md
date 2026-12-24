@@ -245,12 +245,18 @@ LSL(IT<4:0>,1)`. The condition of the instruction at block position p uses
 *first* halfword of a 32-bit instruction; the core fetches the second halfword at
 `epc+2` (states `S_FETCH2`/`S_FETCH2_W`) into `ir2` before decoding. `regs[15]` is
 advanced only once (to `epc+2`), so the execute-time PC view stays `epc+2` and
-PC-read / branch base remain `epc+4` — identical to the 16-bit convention.
+PC-read / branch base remain `epc+4` — identical to the 16-bit convention. A
+sticky `was32` flag (set when a 32-bit instruction is sampled, cleared whenever
+an instruction redirects PC) tells the *next* fetch to start at `epc+4` instead
+of re-reading the captured second halfword.
 
 Within the 32-bit space, `op1 = ir[12:11]` and `op2 = ir[10:4]` select the class
-(Table A5-9). Phase 5 step 1 decodes only the **Branches & miscellaneous control**
-group (`op1=10`, i.e. `ir[15:11]=11110`, branch sub-class flagged by `ir2[15]=1`);
-every other 32-bit encoding stays UNDEFINED.
+(Table A5-9). Phase 5 decodes so far: the **Branches & miscellaneous control**
+group's unconditional B/BL `.W` (`op1=10`, i.e. `ir[15:11]=11110`, branch
+sub-class flagged by `ir2[15]=1`), **MOVW/MOVT** (`ir[15:11]=11110`,
+`ir[9:4]=100100`/`101100`), and **LDR (literal) `.W`** (`ir[15:11]=11111`,
+`ir[10:8]=000`, `ir[7]=U`, `ir[6:4]=101`, `ir[3:0]=1111`). Every other 32-bit
+encoding stays UNDEFINED.
 
 ### B .W / BL .W (unconditional, encoding T4)
 
@@ -277,17 +283,57 @@ Verified bytes (gas 13.2, `coverage32.s`):
 | `b.w +4100` | `f001 b802` | imm10=1, imm11=2 → +4100 (exercises imm10) |
 | `bl.w +6`   | `f000 f803` | imm11=3 → +6, LR=(base)\|1 |
 
+### MOVW / MOVT (MOV immediate encoding T3 / A7.7.79)
+
+```
+ir  (hw1): 1111 0 i 0010 0 imm4[3:0]     MOVW: ir[9:4]=100100
+           1111 0 i 1011 0 imm4[3:0]     MOVT: ir[9:4]=101100
+ir2 (hw2): 0 imm3[2:0] Rd[3:0] imm8[7:0]  hw2[15] fixed 0, Rd = hw2[11:8]
+```
+
+`imm16 = imm4:i:imm3:imm8 = ir[3:0]:ir[10]:ir2[14:12]:ir2[7:0]`. MOVW writes
+`Rd = ZeroExtend(imm16)`; MOVT writes `Rd<31:16> = imm16` and leaves `Rd<15:0>`
+unchanged. `Rd ∈ {13,15}` is UNPREDICTABLE → the core halts UNDEF. Note MOVW's
+`ir[9:4]=100100` differs from the modified-immediate MOV (`000100`), ADDW
+(`100000`) and SUBW (`011010`) forms in the same `11110` group — verified
+collision-free against gas.
+
+Verified bytes (gas 13.2):
+
+| instruction | bytes | check |
+|-------------|-------|-------|
+| `movw r0, #0x1234` | `f241 2034` | imm4=1, i=0, imm3=2, imm8=0x34 |
+| `movw r7, #0xabcd` | `f64a 37cd` | i=1 path, imm4=a, imm3=3 |
+| `movw r8, #0x1234` | `f241 2834` | Rd bit 3 (high register) |
+| `movt r12, #0x1234`| `f2c1 2c34` | MOVT flag bit `ir[7]` |
+| `movt r0, #0x100`  | `f2c0 1000` | imm4=0, i=1, imm3=0, imm8=0 |
+
+### LDR (literal) .W (encoding T2)
+
+```
+ir  (hw1): 11111 000 U 101 1111     U = ir[7]: 1 add, 0 subtract
+ir2 (hw2): Rt[3:0] imm12[11:0]      Rt = hw2[15:12]
+```
+
+`address = Align(PC,4) ± ZeroExtend(imm12)` (base `epc+4` aligned, same as the
+16-bit T1 form; range ±4095 — note the 16-bit form's `imm8:'00'` only reaches
+±1020). `Rt == 15` takes the LoadWritePC path (bit 0 must be 1 or the core
+halts PCFAULT). Verified bytes: `ldr.w r4, +4` = `f8df 4000`,
+`ldr.w r5, [pc,#-4]` = `f85f 5004`, `ldr.w ip, +6` = `f8df c006`,
+`ldr.w pc, +2` = `f8df f002`.
+
 ### Still UNDEF in the 32-bit space (later phase-5 steps)
 
-Modified immediate (`adds.w`/`movw`-family `0xF1xx`/`0xF2xx`/`0xF4xx`), plain
-binary immediate, LDR/STR single & literal (`.W`), LDM/STM (`.W`), data-processing
-(shifted register), multiply/divide, conditional `B<c>.W` (T3), MSR/MRS/hints/UDF
-(the rest of the branches-&-misc group). The decoder's `default` arm UNDEFs all of
-these; `coverage32.s` only exercises the unconditional B/BL `.W` path.
+Modified immediate (`adds.w`/`movs.w`-family `0xF0xx`–`0xF5xx`), plain binary
+immediate (ADDW/SUBW `0xF2xx`/`F3xx`/`F5xx` non-MOVW), LDR/STR single &
+SP-relative (`.W`), LDM/STM (`.W`), data-processing (shifted register),
+multiply/divide, conditional `B<c>.W` (T3), MSR/MRS/hints/UDF (the rest of the
+branches-&-misc group). The decoder's `default` arm UNDEFs all of these.
 
 ## Deferred (later phases)
 
 - Remaining 32-bit (`.W`) encodings — see "32-bit Thumb-2 encodings" above for
-  what phase 5 step 1 decoded (unconditional B/BL `.W`) and what is still UNDEF.
+  what phase 5 decoded so far (unconditional B/BL `.W`, MOVW/MOVT, LDR literal
+  `.W`) and what is still UNDEF.
 - ADR (PC-relative, `Align(PC,4)` base) — rare; software uses LDR literal.
 - Exception model (SVC/BKPT become real exceptions), NVIC, MPU.

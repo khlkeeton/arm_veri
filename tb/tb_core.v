@@ -11,11 +11,15 @@
 //                SP-relative, PUSH/POP, STM/LDM writeback, IT block, MUL,
 //                CBZ/CBNZ, BX/BLX round trips, SVC halt, plus register/flag
 //                and SRAM checkpoint inspection.
-//   Scenarios 2..18: tiny poked images covering every halt cause (SVC, BKPT,
+//   Scenarios 2..19: tiny poked images covering every halt cause (SVC, BKPT,
 //                UDF, UNDEF, PCFAULT, BUSERR), the Phase-3/4 decoder rules
 //                (hint space executes as NOP, IT-in-IT, B<cond> inside IT,
 //                MOVS-in-IT, ADR T1, CMP T2 UNPREDICTABLE corners, ALU to
 //                PC branches) and the byte-lane steering regression (s13).
+//   Scenarios 20..26: Phase-5 32-bit Thumb-2 — MOVW/MOVT field packing (low
+//                and high Rd), LDR (literal) .W forward/backward, the
+//                Rd-in-{13,15} UNDEF corners and the not-yet-decoded .W
+//                forms (addw/movs.w/sub.w) staying UNDEF.
 //
 // The m_req bus-master protocol (single-cycle request pulses, no rvalid
 // without a request) is monitored continuously.
@@ -623,6 +627,110 @@ module tb_core;
                 $display("tb_core: FAIL: s19: sp = %08x, expected 0x20001000",
                           u_core.regs[13]);
             end
+            // ---- Phase 5 step 2: MOVW / MOVT / LDR (literal) .W ----
+
+            // s20: MOVW (MOV immediate T3): Rd = ZeroExtend(imm4:i:imm3:imm8).
+            //      movw r0,#0x1234 at 0x08 (f241 2034: imm4=1, i=0, imm3=2,
+            //      imm8=0x34); movw r7,#0xabcd at 0x0C (f64a 37cd: the i=1
+            //      path, imm4=a, imm3=3). SVC at 0x10 proves flow.
+            run_hw_image("s20 movw",
+                         16'hF241, 16'h2034, 16'hF64A, 16'h37CD,
+                         16'hDF00, 5, HALT_SVC);
+            checks = checks + 1;
+            if (u_core.regs[0] !== 32'h0000_1234) begin
+                errors = errors + 1;
+                $display("tb_core: FAIL: s20: r0 = %08x, expected 0x1234",
+                         u_core.regs[0]);
+            end
+            if (u_core.regs[7] !== 32'h0000_ABCD) begin
+                errors = errors + 1;
+                $display("tb_core: FAIL: s20: r7 = %08x, expected 0xABCD",
+                         u_core.regs[7]);
+            end
+
+            // s21: MOVT keeps the bottom halfword: movs r0,#0x34 at 0x08,
+            //      movt r0,#0x1234 at 0x0A (f2c1 2034) -> r0 = 0x12340034.
+            run_hw_image("s21 movt",
+                         16'h2034, 16'hF2C1, 16'h2034, 16'hDF00,
+                         16'h0000, 4, HALT_SVC);
+            checks = checks + 1;
+            if (u_core.regs[0] !== 32'h1234_0034) begin
+                errors = errors + 1;
+                $display("tb_core: FAIL: s21: r0 = %08x, expected 0x12340034",
+                         u_core.regs[0]);
+            end
+
+            // s22: MOVW/MOVT with Rd bit3 set (R8/R12): movw r8,#0x1234
+            //      (f241 2834), movt r12,#0x1234 (f2c1 2c34). R12 starts at
+            //      0 (reset), so MOVT must yield 0x12340000.
+            run_hw_image("s22 movw/movt high Rd",
+                         16'hF241, 16'h2834, 16'hF2C1, 16'h2C34,
+                         16'hDF00, 5, HALT_SVC);
+            checks = checks + 1;
+            if (u_core.regs[8] !== 32'h0000_1234) begin
+                errors = errors + 1;
+                $display("tb_core: FAIL: s22: r8 = %08x, expected 0x1234",
+                         u_core.regs[8]);
+            end
+            if (u_core.regs[12] !== 32'h1234_0000) begin
+                errors = errors + 1;
+                $display("tb_core: FAIL: s22: r12 = %08x, expected 0x12340000",
+                         u_core.regs[12]);
+            end
+
+            // s23: LDR (literal) .W forward: ldr.w r0,[pc,#4] at 0x08
+            //      (f8df 0004: U=1, imm12=4) -> base Align(0x0C,4)=0x0C,
+            //      addr=0x10; the pool word there is 0x0000005A (h4 is the
+            //      low halfword; 0x12 stays cleared). SVC at 0x0C.
+            run_hw_image("s23 ldr lit .W fwd",
+                         16'hF8DF, 16'h0004, 16'hDF00, 16'h0000,
+                         16'h005A, 5, HALT_SVC);
+            checks = checks + 1;
+            if (u_core.regs[0] !== 32'h0000_005A) begin
+                errors = errors + 1;
+                $display("tb_core: FAIL: s23: r0 = %08x, expected 0x5A",
+                         u_core.regs[0]);
+            end
+
+            // s24: LDR (literal) .W backward with Rt bit3 set: ldr.w
+            //      r12,[pc,#-8] at 0x08 (f85f C008: U=0, imm12=8) -> base
+            //      0x0C, addr=0x04, the reset-vector word 0x00000009.
+            run_hw_image("s24 ldr lit .W neg",
+                         16'hF85F, 16'hC008, 16'hDF00,
+                         16'h0000, 16'h0000, 3, HALT_SVC);
+            checks = checks + 1;
+            if (u_core.regs[12] !== 32'h0000_0009) begin
+                errors = errors + 1;
+                $display("tb_core: FAIL: s24: r12 = %08x, expected 0x09",
+                         u_core.regs[12]);
+            end
+
+            // s25: MOVW/MOVT with Rd in {13,15} is UNPREDICTABLE -> UNDEF
+            //      (deterministic choice, file-header convention). Note the
+            //      encodings keep hw2[15]=0 (Rd lives in hw2[11:8]).
+            run_hw_image("s25a movw r13",
+                         16'hF240, 16'h0D00, 16'h0000, 16'h0000,
+                         16'h0000, 2, HALT_UNDEF);
+            run_hw_image("s25b movw r15",
+                         16'hF240, 16'h0F00, 16'h0000, 16'h0000,
+                         16'h0000, 2, HALT_UNDEF);
+            run_hw_image("s25c movt r13",
+                         16'hF2C0, 16'h0D00, 16'h0000, 16'h0000,
+                         16'h0000, 2, HALT_UNDEF);
+
+            // s26: 32-bit encodings not decoded yet stay UNDEF — regression
+            //      guard for the new arms: addw (plain binary immediate,
+            //      f20f 0008), movs.w (modified immediate, f05f 02ff),
+            //      sub.w (f1a1 0008).
+            run_hw_image("s26a addw undef",
+                         16'hF20F, 16'h0008, 16'h0000, 16'h0000,
+                         16'h0000, 2, HALT_UNDEF);
+            run_hw_image("s26b movs.w undef",
+                         16'hF05F, 16'h02FF, 16'h0000, 16'h0000,
+                         16'h0000, 2, HALT_UNDEF);
+            run_hw_image("s26c sub.w undef",
+                         16'hF1A1, 16'h0008, 16'h0000, 16'h0000,
+                         16'h0000, 2, HALT_UNDEF);
         end
     endtask
 
