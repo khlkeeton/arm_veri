@@ -29,3 +29,6 @@ Thumbs.db
 *.bin
 *.hex
 !scripts/*.hex
+# Test-data ROM images referenced by testbenches must be committed
+# (they are inputs, not build outputs).
+!tb/data/*.hex

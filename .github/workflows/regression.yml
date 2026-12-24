@@ -22,6 +22,21 @@ jobs:
           chmod +x scripts/*.sh
           ./scripts/run_tests.sh
 
+      - name: Annotate failures (public diagnostics)
+        if: failure()
+        run: |
+          # Surface log tails as ::error:: annotations so failures are
+          # diagnosable from the public API / UI without artifact access.
+          shopt -s nullglob
+          for log in build/logs/*.log; do
+            echo "::error file=${log}::failure output: $(basename "$log")"
+            tail -n 30 "$log" | while IFS= read -r line; do
+              esc=${line//%/%25}
+              esc=${esc//$'\r'/%0D}
+              echo "::error::${esc}"
+            done
+          done
+
       - name: Upload logs and waveforms on failure
         if: failure()
         uses: actions/upload-artifact@v4

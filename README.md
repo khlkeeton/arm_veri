@@ -107,6 +107,11 @@ log artifacts are uploaded when a test fails.
 2. Register the test in `scripts/tests.list`.
 3. `make test` — the **entire** suite must pass before committing.
 4. Update this README (status table below) and commit.
+5. After pushing, verify **both** the local regression and the GitHub Actions
+   `regression` workflow result before moving on to the next step. The workflow
+   status/conclusion is public via the GitHub API
+   (`/repos/khlkeeton/arm_veri/actions/runs`); failed runs additionally emit
+   `::error::` annotations with log tails and upload the `build/logs/` artifact.
 
 ## Implementation status
 
