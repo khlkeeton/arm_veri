@@ -16,10 +16,14 @@
 //                (hint space executes as NOP, IT-in-IT, B<cond> inside IT,
 //                MOVS-in-IT, ADR T1, CMP T2 UNPREDICTABLE corners, ALU to
 //                PC branches) and the byte-lane steering regression (s13).
-//   Scenarios 20..26: Phase-5 32-bit Thumb-2 — MOVW/MOVT field packing (low
-//                and high Rd), LDR (literal) .W forward/backward, the
-//                Rd-in-{13,15} UNDEF corners and the not-yet-decoded .W
-//                forms (addw/movs.w/sub.w) staying UNDEF.
+//   Scenarios 20..34: Phase-5 32-bit Thumb-2 — MOVW/MOVT field packing (low
+//                and high Rd) and their Rd-in-{13,15} UNDEF corners, LDR
+//                (literal) .W forward/backward, the modified-immediate family
+//                (all ten ops with the MOV/MVN/TST/TEQ/CMN/CMP aliases,
+//                ThumbExpandImm_C pattern classes, flag rules, ADD/SUB SP
+//                forms, UNDEF register corners and 32-bit-inside-IT slots),
+//                and the not-yet-decoded .W forms (addw / unallocated op)
+//                staying UNDEF.
 //
 // The m_req bus-master protocol (single-cycle request pulses, no rvalid
 // without a request) is monitored continuously.
@@ -719,18 +723,228 @@ module tb_core;
                          16'h0000, 2, HALT_UNDEF);
 
             // s26: 32-bit encodings not decoded yet stay UNDEF — regression
-            //      guard for the new arms: addw (plain binary immediate,
-            //      f20f 0008), movs.w (modified immediate, f05f 02ff),
-            //      sub.w (f1a1 0008).
+            //      guard: the addw shell (plain binary immediate, op=10000,
+            //      f20f 0008; a later step) and the two unallocated modified-
+            //      immediate ops 00101 / 01100 (f0a1 / f181 0008).  (The
+            //      original s26b/s26c guards, f05f/f1a1, are decoded from
+            //      step 3 on and reappear as the s29 flag scenarios.)
             run_hw_image("s26a addw undef",
                          16'hF20F, 16'h0008, 16'h0000, 16'h0000,
                          16'h0000, 2, HALT_UNDEF);
-            run_hw_image("s26b movs.w undef",
-                         16'hF05F, 16'h02FF, 16'h0000, 16'h0000,
+            run_hw_image("s26b op 00101 undef",
+                         16'hF0A1, 16'h0008, 16'h0000, 16'h0000,
                          16'h0000, 2, HALT_UNDEF);
-            run_hw_image("s26c sub.w undef",
-                         16'hF1A1, 16'h0008, 16'h0000, 16'h0000,
+            run_hw_image("s26c op 01100 undef",
+                         16'hF181, 16'h0008, 16'h0000, 16'h0000,
                          16'h0000, 2, HALT_UNDEF);
+
+            // ---- Phase 5 step 3: data processing (modified immediate) ----
+            // hw1 = 11110 i op[4:0] S Rn, hw2 = 0 imm3 Rd imm8;
+            // imm12 = i:imm3:imm8 expanded by ThumbExpandImm_C.
+
+            // s27: logical ops, S=0.  Image at 0x08 (13 halfwords):
+            //   movw r0,#0xF0; and.w r1,r0,#0x3C; orr.w r2,r0,#0x0F;
+            //   eor.w r3,r0,#0x3C; bic.w r4,r0,#0xF0; orn.w r5,r0,#0x0F;
+            //   svc.  All immediates are '00'-pattern byte forms.
+            clear_rom_head;
+            u_rom.mem[0] = 32'h2000_1000;
+            u_rom.mem[1] = 32'h0000_0009;
+            poke_hw(32'h08, 16'hF240); poke_hw(32'h0A, 16'h00F0);
+            poke_hw(32'h0C, 16'hF000); poke_hw(32'h0E, 16'h013C);
+            poke_hw(32'h10, 16'hF040); poke_hw(32'h12, 16'h020F);
+            poke_hw(32'h14, 16'hF080); poke_hw(32'h16, 16'h033C);
+            poke_hw(32'h18, 16'hF020); poke_hw(32'h1A, 16'h04F0);
+            poke_hw(32'h1C, 16'hF060); poke_hw(32'h1E, 16'h050F);
+            poke_hw(32'h20, 16'hDF00);
+            do_reset;
+            run_to_halt(300, ok);
+            check(ok, "s27: no halt within cycle cap");
+            if (ok) begin
+                check(halt_cause === HALT_SVC, "s27: halt cause != SVC");
+                chk_reg(0,  32'h0000_00F0, "s27 movw");
+                chk_reg(1,  32'h0000_0030, "s27 and  F0&3C");
+                chk_reg(2,  32'h0000_00FF, "s27 orr  F0|0F");
+                chk_reg(3,  32'h0000_00CC, "s27 eor  F0^3C");
+                chk_reg(4,  32'h0000_0000, "s27 bic  F0&~F0");
+                chk_reg(5,  32'hFFFF_FFF0, "s27 orn  F0|~0F");
+            end
+
+            // s28: ThumbExpandImm_C pattern classes.  One mov.w per class:
+            // imm12 0x377 (0xXXXXXXXX), 0x177 (0x00XX00XX), 0x277
+            // (0xXX00XX00), 0x301, 0x080 (0x000000XX), then rotations
+            // 0xF80 (r=31), 0xD80 (r=27), 0x400 (r=8), 0x440 (r=8).
+            clear_rom_head;
+            u_rom.mem[0] = 32'h2000_1000;
+            u_rom.mem[1] = 32'h0000_0009;
+            poke_hw(32'h08, 16'hF04F); poke_hw(32'h0A, 16'h3077);
+            poke_hw(32'h0C, 16'hF04F); poke_hw(32'h0E, 16'h1177);
+            poke_hw(32'h10, 16'hF04F); poke_hw(32'h12, 16'h2277);
+            poke_hw(32'h14, 16'hF04F); poke_hw(32'h16, 16'h3301);
+            poke_hw(32'h18, 16'hF04F); poke_hw(32'h1A, 16'h0480);
+            poke_hw(32'h1C, 16'hF44F); poke_hw(32'h1E, 16'h7580);
+            poke_hw(32'h20, 16'hF44F); poke_hw(32'h22, 16'h5680);
+            poke_hw(32'h24, 16'hF04F); poke_hw(32'h26, 16'h4700);
+            poke_hw(32'h28, 16'hF04F); poke_hw(32'h2A, 16'h4C40);
+            poke_hw(32'h2C, 16'hDF00);
+            do_reset;
+            run_to_halt(400, ok);
+            check(ok, "s28: no halt within cycle cap");
+            if (ok) begin
+                check(halt_cause === HALT_SVC, "s28: halt cause != SVC");
+                chk_reg(0,  32'h7777_7777, "s28 0xXXXXXXXX");
+                chk_reg(1,  32'h0077_0077, "s28 0x00XX00XX");
+                chk_reg(2,  32'h7700_7700, "s28 0xXX00XX00");
+                chk_reg(3,  32'h0101_0101, "s28 0xXXXXXXXX b");
+                chk_reg(4,  32'h0000_0080, "s28 0x000000XX");
+                chk_reg(5,  32'h0000_0100, "s28 rot 31");
+                chk_reg(6,  32'h0000_1000, "s28 rot 27");
+                chk_reg(7,  32'h8000_0000, "s28 rot 8");
+                chk_reg(12, 32'hC000_0000, "s28 rot 8b");
+            end
+
+            // s29: flag behaviour.  Logical forms (MOV/MOVN/TST/TEQ and the
+            // S=1 logical ops) take C from the expansion: rotation ->
+            // imm32<31>, '00'-pattern -> carry-in passthrough; V is never
+            // written.  Arithmetic forms take C/V from AddWithCarry.
+            // s29a: movs.w r0,#0x80000000 — rot 8: N=1 Z=0 C=1, V stays 0.
+            run_hw_image("s29a movs rot8",
+                         16'hF05F, 16'h4000, 16'hDF00, 16'h0000,
+                         16'h0000, 3, HALT_SVC);
+            check(u_core.n_flag === 1'b1, "s29a: N != 1");
+            check(u_core.z_flag === 1'b0, "s29a: Z != 0");
+            check(u_core.c_flag === 1'b1, "s29a: C != 1 (rot-8 carry)");
+            check(u_core.v_flag === 1'b0, "s29a: V != 0");
+            chk_reg(0, 32'h8000_0000, "s29a");
+            // s29b: '00'-pattern passthrough — the second movs keeps C=1
+            // from the first (rotation) instruction.
+            run_hw_image("s29b movs pass-carry",
+                         16'hF05F, 16'h4000, 16'hF05F, 16'h0180,
+                         16'hDF00, 5, HALT_SVC);
+            check(u_core.c_flag === 1'b1, "s29b: C != 1 (passthrough)");
+            check(u_core.n_flag === 1'b0, "s29b: N != 0");
+            chk_reg(1, 32'h0000_0080, "s29b");
+            // s29c: tst.w r0,#0xC0 with r0=0x30 -> Z=1, C passthrough (0).
+            run_hw_image("s29c tst",
+                         16'hF240, 16'h0030, 16'hF010, 16'h0FC0,
+                         16'hDF00, 5, HALT_SVC);
+            check(u_core.z_flag === 1'b1, "s29c: Z != 1");
+            check(u_core.n_flag === 1'b0, "s29c: N != 0");
+            check(u_core.c_flag === 1'b0, "s29c: C != 0 (passthrough)");
+            check(u_core.v_flag === 1'b0, "s29c: V != 0 (unchanged)");
+            // s29d: cmp.w r0,#0x31 with r0=0x30 -> borrow: N=1 C=0 V=0.
+            run_hw_image("s29d cmp borrow",
+                         16'hF240, 16'h0030, 16'hF1B0, 16'h0F31,
+                         16'hDF00, 5, HALT_SVC);
+            check(u_core.n_flag === 1'b1, "s29d: N != 1");
+            check(u_core.c_flag === 1'b0, "s29d: C != 0 (borrow)");
+            check(u_core.v_flag === 1'b0, "s29d: V != 0");
+            // s29e: cmn.w r0,#0x80000000 with r0=0x80000000 -> wraps to 0
+            // with C=1 (unsigned carry-out) and V=1 (signed overflow:
+            // min-int + min-int); N=0, Z=1.
+            run_hw_image("s29e cmn ovf",
+                         16'hF05F, 16'h4000, 16'hF110, 16'h4F00,
+                         16'hDF00, 5, HALT_SVC);
+            check(u_core.z_flag === 1'b1, "s29e: Z != 1");
+            check(u_core.c_flag === 1'b1, "s29e: C != 1");
+            check(u_core.v_flag === 1'b1, "s29e: V != 1 (signed ovf)");
+            check(u_core.n_flag === 1'b0, "s29e: N != 0");
+            // s29f: mvn.w r0,#0 -> 0xFFFFFFFF; adds.w r0,r0,#1 wraps:
+            // r0=0 Z=1 C=1 V=0.
+            run_hw_image("s29f mvn+adds",
+                         16'hF06F, 16'h0000, 16'hF110, 16'h0001,
+                         16'hDF00, 5, HALT_SVC);
+            check(u_core.z_flag === 1'b1, "s29f: Z != 1");
+            check(u_core.c_flag === 1'b1, "s29f: C != 1");
+            chk_reg(0, 32'h0000_0000, "s29f");
+            // s29g: sbcs.w r2,r1,#2 with r1=1, C=0 -> r2 = 1-2-1 = -2,
+            // C=0 (borrow), N=1, V=0.
+            run_hw_image("s29g sbcs",
+                         16'hF240, 16'h0101, 16'hF171, 16'h0202,
+                         16'hDF00, 5, HALT_SVC);
+            chk_reg(2, 32'hFFFF_FFFE, "s29g");
+            check(u_core.c_flag === 1'b0, "s29g: C != 0 (borrow)");
+            check(u_core.n_flag === 1'b1, "s29g: N != 1");
+            // s29h: rsbs.w r1,r0,#3 with r0=10 -> r1 = 3-10 = -7,
+            // N=1 C=0 V=0.
+            run_hw_image("s29h rsbs",
+                         16'hF240, 16'h000A, 16'hF1D0, 16'h0103,
+                         16'hDF00, 5, HALT_SVC);
+            chk_reg(1, 32'hFFFF_FFF9, "s29h");
+            check(u_core.c_flag === 1'b0, "s29h: C != 0 (borrow)");
+            check(u_core.v_flag === 1'b0, "s29h: V != 0");
+
+            // s30: UNPREDICTABLE register corners -> UNDEF halts (the
+            // deterministic choice documented in the file header).  gas
+            // rejects every one of these encodings, so they are poked
+            // directly (mnemonic comments give the source-level intent).
+            run_hw_image("s30a and d13",   16'hF001, 16'h0D08, 16'h0000,
+                         16'h0000, 16'h0000, 2, HALT_UNDEF);
+            run_hw_image("s30b and n13",   16'hF00D, 16'h0008, 16'h0000,
+                         16'h0000, 16'h0000, 2, HALT_UNDEF);
+            run_hw_image("s30c orr n13",   16'hF04D, 16'h0008, 16'h0000,
+                         16'h0000, 16'h0000, 2, HALT_UNDEF);
+            run_hw_image("s30d add d13",   16'hF101, 16'h0D08, 16'h0000,
+                         16'h0000, 16'h0000, 2, HALT_UNDEF);
+            run_hw_image("s30e addsp d15", 16'hF10D, 16'h0F08, 16'h0000,
+                         16'h0000, 16'h0000, 2, HALT_UNDEF);
+            run_hw_image("s30f mov d15",   16'hF04F, 16'h0F08, 16'h0000,
+                         16'h0000, 16'h0000, 2, HALT_UNDEF);
+            run_hw_image("s30g movs d13",  16'hF05F, 16'h0D08, 16'h0000,
+                         16'h0000, 16'h0000, 2, HALT_UNDEF);
+            run_hw_image("s30h exp 0x100", 16'hF04F, 16'h1000, 16'h0000,
+                         16'h0000, 16'h0000, 2, HALT_UNDEF);
+            run_hw_image("s30h2 exp 0x200", 16'hF04F, 16'h2000, 16'h0000,
+                         16'h0000, 16'h0000, 2, HALT_UNDEF);
+            run_hw_image("s30h3 exp 0x300", 16'hF04F, 16'h3000, 16'h0000,
+                         16'h0000, 16'h0000, 2, HALT_UNDEF);
+            run_hw_image("s30i tst n15",   16'hF01F, 16'h0F08, 16'h0000,
+                         16'h0000, 16'h0000, 2, HALT_UNDEF);
+            run_hw_image("s30j tst n13",   16'hF01D, 16'h0F08, 16'h0000,
+                         16'h0000, 16'h0000, 2, HALT_UNDEF);
+            run_hw_image("s30k cmp n15",   16'hF1BF, 16'h0F08, 16'h0000,
+                         16'h0000, 16'h0000, 2, HALT_UNDEF);
+            run_hw_image("s30l rsb n13",   16'hF1CD, 16'h0008, 16'h0000,
+                         16'h0000, 16'h0000, 2, HALT_UNDEF);
+            run_hw_image("s30m eor d15",   16'hF081, 16'h0F08, 16'h0000,
+                         16'h0000, 16'h0000, 2, HALT_UNDEF);
+            run_hw_image("s30n bic d15",   16'hF021, 16'h0F08, 16'h0000,
+                         16'h0000, 16'h0000, 2, HALT_UNDEF);
+
+            // s31: ADD/SUB (SP +- immediate) T3 — Rn==13 redirects here and
+            // d==13 is LEGAL (unlike the plain forms).  SP starts at
+            // 0x20001000 (the poked initial MSP).
+            run_hw_image("s31 sp forms",
+                         16'hF10D, 16'h0008, 16'hF1AD, 16'h0D08,
+                         16'hDF00, 5, HALT_SVC);
+            chk_reg(0,  32'h2000_1008, "s31 add sp,#8");
+            chk_reg(13, 32'h2000_0FF8, "s31 sub sp,#8");
+
+            // s32: CMP/CMN allow Rn==13 (SP) — the legal contrast to the
+            // TST/TEQ n==13 UNDEF above.  0x20001000 - 8: C=1 (no borrow),
+            // N=0 Z=0 V=0.
+            run_hw_image("s32 cmp sp",
+                         16'hF1BD, 16'h0F08, 16'hDF00, 16'h0000,
+                         16'h0000, 3, HALT_SVC);
+            check(u_core.c_flag === 1'b1, "s32: C != 1");
+            check(u_core.z_flag === 1'b0, "s32: Z != 0");
+            check(u_core.n_flag === 1'b0, "s32: N != 0");
+            check(u_core.v_flag === 1'b0, "s32: V != 0");
+
+            // s34: 32-bit modified-imm inside an IT block.  The 32-bit forms
+            // honour S unconditionally (no !InITBlock() rule in their
+            // preambles), so movs.w in an executing slot writes flags —
+            // unlike 16-bit movs, which is UNDEF there (s6).  The setup is
+            // movs r0,#0 (Z=1) so the "it eq" slot executes.
+            run_hw_image("s34a mov.w in it",
+                         16'h2000, 16'hBF08, 16'hF44F, 16'h7180,
+                         16'hDF00, 5, HALT_SVC);
+            chk_reg(1, 32'h0000_0100, "s34a");
+            check(u_core.itstate === 8'd0, "s34a: ITSTATE not cleared");
+            run_hw_image("s34b movs.w in it",
+                         16'h2000, 16'hBF08, 16'hF05F, 16'h0100,
+                         16'hDF00, 5, HALT_SVC);
+            chk_reg(1, 32'h0000_0000, "s34b");
+            check(u_core.z_flag === 1'b1, "s34b: Z != 1 (S in IT slot)");
         end
     endtask
 

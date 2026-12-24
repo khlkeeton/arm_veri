@@ -19,8 +19,11 @@
 //   * Stack/multiple: PUSH, POP, STM, LDM (T1 forms).
 //   * Branches: B, B<cond>, CBZ, CBNZ, BX, BLX (reg), MOV/ADD-to-PC;
 //     32-bit unconditional B/BL .W (Phase 5).
-//   * 32-bit Thumb-2 (.W, Phase 5, partial): MOVW/MOVT and LDR (literal) .W;
-//     every other 32-bit encoding halts UNDEFINED until a later step.
+//   * 32-bit Thumb-2 (.W, Phase 5, partial): MOVW/MOVT, LDR (literal) .W and
+//     the data-processing (modified immediate) family — AND/BIC/ORR/ORN/EOR/
+//     ADD/ADC/SBC/SUB/RSB with the MOV/MVN/TST/TEQ/CMN/CMP aliases and the
+//     ADD/SUB SP forms; every other 32-bit encoding halts UNDEFINED until a
+//     later step.
 //   * IT blocks: full ITSTATE semantics; B<cond> uses its own condition field,
 //     every other instruction in a block uses IT[7:4] (CurrentCond(), §A7.3.1).
 //   * Reset: architectural vector fetch — SP from 0x00000000, PC from
@@ -195,6 +198,53 @@ module arm_core (
     // Rd<15:0> unchanged.
     wire [15:0] mov_imm16 = {ir[3:0], ir[10], ir2[14:12], ir2[7:0]};
 
+    // 32-bit modified immediate (DDI0403E.e A5.3.1 Table A5-10, expansion
+    // A5.3.2 / ThumbExpandImm_C).  hw1 = 11110 i op[4:0] S Rn, hw2 = 0 imm3
+    // Rd imm8;  imm12 = i:imm3:imm8.  Ten ops are allocated (AND BIC ORR ORN
+    // EOR ADD ADC SBC SUB RSB); every other op in the space stays UNDEFINED.
+    // Aliases/redirects share the shell (same bits, different semantics):
+    //   ORR/ORN with Rn==1111   -> MOV / MVN  (result = imm32 / ~imm32)
+    //   AND/EOR with Rd==1111&&S -> TST / TEQ (flags only, result discarded)
+    //   ADD/SUB with Rd==1111&&S -> CMN / CMP (flags only, result discarded)
+    //   ADD/SUB with Rn==1101   -> ADD/SUB (SP +- immediate) T3 (d==13 legal)
+    // All modified-imm ops have op[4]=0, so they cannot collide with the
+    // MOVW/MOVT/ADDW/SUBW shells (op[5]=1) or the branch arm (ir2[15]==1).
+    wire [4:0]  mi_op    = ir[9:5];
+    wire        mi_S     = ir[4];
+    wire [3:0]  mi_Rn    = ir[3:0];
+    wire [3:0]  mi_Rd    = ir2[11:8];
+    wire        mi_op_ok = (mi_op == 5'b00000) || (mi_op == 5'b00001) ||
+                           (mi_op == 5'b00010) || (mi_op == 5'b00011) ||
+                           (mi_op == 5'b00100) || (mi_op == 5'b01000) ||
+                           (mi_op == 5'b01010) || (mi_op == 5'b01011) ||
+                           (mi_op == 5'b01101) || (mi_op == 5'b01110);
+    // ThumbExpandImm_C: imm12<11:10> == '00' selects one of four byte-pattern
+    // constants (imm8 == 0 with imm3 != 000 is UNPREDICTABLE); otherwise
+    // ROR(ZeroExtend('1':imm12<6:0>), imm12<11:7>) — the rotate amount is
+    // 8..31 in that branch.  Carry-out: '00' patterns pass the carry-in
+    // (APSR.C) through unchanged; the rotation yields imm32<31> (ROR_C:
+    // carry_out = result<31>).
+    wire [11:0] mi_imm12  = {ir[10], ir2[14:12], ir2[7:0]};
+    wire        mi_rot    = (mi_imm12[11:10] != 2'b00);
+    wire [31:0] mi_imm_b0 = {24'd0, mi_imm12[7:0]};                      // 0x000000XX
+    wire [31:0] mi_imm_b1 = {8'd0, mi_imm12[7:0], 8'd0, mi_imm12[7:0]};  // 0x00XX00XX
+    wire [31:0] mi_imm_b2 = {mi_imm12[7:0], 8'd0, mi_imm12[7:0], 8'd0};  // 0xXX00XX00
+    wire [31:0] mi_imm_b3 = {4{mi_imm12[7:0]}};                          // 0xXXXXXXXX
+    wire [31:0] mi_imm_norot = (mi_imm12[9:8] == 2'b00) ? mi_imm_b0 :
+                               (mi_imm12[9:8] == 2'b01) ? mi_imm_b1 :
+                               (mi_imm12[9:8] == 2'b10) ? mi_imm_b2 :
+                                                             mi_imm_b3;
+    wire [31:0] mi_unrot = {24'd0, 1'b1, mi_imm12[6:0]};
+    wire [4:0]  mi_rotam = mi_imm12[11:7];
+    // Wrap-around shift: (5'd0 - mi_rotam) == 32 - mi_rotam; for the unused
+    // amount-0 case this degenerates to a plain passthrough (x>>0 | x<<0).
+    wire [31:0] mi_ror   = (mi_unrot >> mi_rotam) | (mi_unrot << (5'd0 - mi_rotam));
+    wire [31:0] mi_imm32 = mi_rot ? mi_ror : mi_imm_norot;
+    wire        mi_carry = mi_rot ? mi_ror[31] : c_flag;
+    // UNPREDICTABLE expansion corner: imm12 in {0x100, 0x200, 0x300}.
+    wire        mi_exp_undef = !mi_rot && (mi_imm12[7:0] == 8'd0) &&
+                               (mi_imm12[9:8] != 2'b00);
+
     // ---- decoded ALU / operand control (combinational, from ir) ----
     reg  [2:0]  cls;              // instruction class
     reg  [3:0]  d_rd;             // destination register index (writes)
@@ -210,13 +260,18 @@ module arm_core (
     reg         d_use_reg;        // 1: shift amount from d_rm
     reg         d_setflags;       // instruction updates flags at all
     reg         d_wN, d_wZ, d_wC, d_wV;  // which flags to write
+    reg         d_c_exp;         // 1: C flag comes from the modified-immediate
+                                 //    expansion carry (mi_carry) instead of the
+                                 //    ALU carry (logical ops / MOV / MVN /
+                                 //    TST / TEQ; arithmetic keeps the ALU)
     reg         d_pc_write;       // destination is PC (ALUWritePC). Only the
                                   // 4-bit-dest forms (ADD/MOV reg T2/T1 at
                                   // 0x44xx/0x46xx, d = {ir[7],ir[2:0]}) can
                                   // encode d==15; every 3-bit Rd form
                                   // addresses r0-r7 only, never PC.
     reg  [2:0]  d_res_cls;        // writeback result source: 0 ALU, 1 MUL, 2 EXT,
-                                  // 3 MOVW imm16, 4 MOVT {imm16, old[15:0]}
+                                  // 3 MOVW imm16, 4 MOVT {imm16, old[15:0]},
+                                  // 5 mod-imm MOV (imm32), 6 mod-imm MVN (~imm32)
     reg  [2:0]  d_ext_op;         // extend/reverse select (d_res_cls==2)
     // ---- load/store control ----
     reg  [1:0]  d_ls_size;        // 00 word, 01 half, 10 byte
@@ -308,6 +363,8 @@ module arm_core (
                               (d_res_cls == 3'd2) ? ext_result :
                               (d_res_cls == 3'd3) ? {16'd0, mov_imm16} :
                               (d_res_cls == 3'd4) ? {mov_imm16, ra_data[15:0]} :
+                              (d_res_cls == 3'd5) ? mi_imm32 :
+                              (d_res_cls == 3'd6) ? ~mi_imm32 :
                               alu_result;
 
     // Load/store address: base + offset (register offset uses rb_data = Rm).
@@ -434,6 +491,7 @@ module arm_core (
         d_wZ         = 1'b0;
         d_wC         = 1'b0;
         d_wV         = 1'b0;
+        d_c_exp      = 1'b0;
         d_pc_write   = 1'b0;
         d_res_cls    = 3'd0;
         d_ext_op     = 3'd0;
@@ -1137,11 +1195,14 @@ module arm_core (
         //     group (ir[15:11]==11110, branch sub-class flagged by ir2[15])
         //   * MOVW (MOV immediate T3) / MOVT — ir[15:11]==11110 with
         //     ir[9:4]==100100 (MOVW) / 101100 (MOVT); hw2 = 0 imm3 Rd imm8
+        //   * data processing (modified immediate) — ir[15:11]==11110 with
+        //     ir[9:5] in the ten allocated Table A5-10 ops (AND BIC ORR ORN
+        //     EOR ADD ADC SBC SUB RSB) plus the MOV/MVN/TST/TEQ/CMN/CMP
+        //     aliases and the ADD/SUB SP forms
         //   * LDR (literal) .W — ir[15:11]==11111, ir[10:8]==000, ir[7]=U,
         //     ir[6:4]==101, ir[3:0]==1111; hw2 = Rt imm12
         // Every other 32-bit encoding stays UNDEFINED until a later phase
-        // (modified immediate, plain binary immediate, LDM/STM,
-        // multiply/divide, ...).
+        // (plain binary immediate, LDM/STM, multiply/divide, ...).
         // ====================================================================
         default: begin
             if (ir[15:11] == 5'b11110 && ir2[15] == 1'b1) begin
@@ -1185,6 +1246,170 @@ module arm_core (
                     d_wr_en   = 1'b1;
                     d_res_cls = 3'd4;
                 end
+            end else if (ir[15:11] == 5'b11110 && mi_op_ok) begin
+                // ---- data processing (modified immediate), Table A5-10 ----
+                // Aliases share the shell (see the wire-block comment): the
+                // compare/test forms run the same ALU op with the result
+                // discarded; MOV/MVN take Rd straight from the expansion.
+                // UNPREDICTABLE register corners become UNDEF halts
+                // (file-header convention).  The 32-bit forms honour S
+                // unconditionally (no !InITBlock() rule in their preambles).
+                cls       = CLS_ALU;
+                rd_a      = mi_Rn;
+                d_rd      = mi_Rd;
+                d_op2_imm = 1'b1;
+                d_imm     = mi_imm32;
+                case (mi_op)
+                5'b00000: begin // AND;  TST when Rd==15 && S
+                    d_alu_op = ALU_AND;
+                    if (mi_Rd == 4'd15 && mi_S) begin       // TST: flags only
+                        d_setflags = 1'b1;
+                        d_wN = 1'b1; d_wZ = 1'b1; d_wC = 1'b1; d_c_exp = 1'b1;
+                        if (mi_Rn == 4'd13 || mi_Rn == 4'd15 || mi_exp_undef)
+                            cls = CLS_UNDEF;
+                    end else begin
+                        d_wr_en    = 1'b1;
+                        d_setflags = mi_S;
+                        d_wN = mi_S; d_wZ = mi_S; d_wC = mi_S; d_c_exp = mi_S;
+                        if (mi_Rd == 4'd13 || (mi_Rd == 4'd15 && !mi_S) ||
+                            mi_Rn == 4'd13 || mi_Rn == 4'd15 || mi_exp_undef)
+                            cls = CLS_UNDEF;
+                    end
+                end
+                5'b00001: begin // BIC (no redirects: d/n in {13,15} -> UNDEF)
+                    d_alu_op   = ALU_BIC;
+                    d_wr_en    = 1'b1;
+                    d_setflags = mi_S;
+                    d_wN = mi_S; d_wZ = mi_S; d_wC = mi_S; d_c_exp = mi_S;
+                    if (mi_Rd == 4'd13 || mi_Rd == 4'd15 ||
+                        mi_Rn == 4'd13 || mi_Rn == 4'd15 || mi_exp_undef)
+                        cls = CLS_UNDEF;
+                end
+                5'b00010: begin // ORR;  MOV when Rn==15
+                    if (mi_Rn == 4'd15) begin               // MOV: Rd = imm32
+                        d_res_cls  = 3'd5;
+                        d_wr_en    = 1'b1;
+                        d_setflags = mi_S;
+                        d_wN = mi_S; d_wZ = mi_S; d_wC = mi_S; d_c_exp = mi_S;
+                        if (mi_Rd == 4'd13 || mi_Rd == 4'd15 || mi_exp_undef)
+                            cls = CLS_UNDEF;
+                    end else begin
+                        d_alu_op   = ALU_ORR;
+                        d_wr_en    = 1'b1;
+                        d_setflags = mi_S;
+                        d_wN = mi_S; d_wZ = mi_S; d_wC = mi_S; d_c_exp = mi_S;
+                        if (mi_Rd == 4'd13 || mi_Rd == 4'd15 ||
+                            mi_Rn == 4'd13 || mi_exp_undef)
+                            cls = CLS_UNDEF;
+                    end
+                end
+                5'b00011: begin // ORN;  MVN when Rn==15
+                    if (mi_Rn == 4'd15) begin               // MVN: Rd = ~imm32
+                        d_res_cls  = 3'd6;
+                        d_wr_en    = 1'b1;
+                        d_setflags = mi_S;
+                        d_wN = mi_S; d_wZ = mi_S; d_wC = mi_S; d_c_exp = mi_S;
+                        if (mi_Rd == 4'd13 || mi_Rd == 4'd15 || mi_exp_undef)
+                            cls = CLS_UNDEF;
+                    end else begin
+                        d_alu_op = ALU_ORR;
+                        d_imm    = ~mi_imm32;               // Rn | ~imm
+                        d_wr_en    = 1'b1;
+                        d_setflags = mi_S;
+                        d_wN = mi_S; d_wZ = mi_S; d_wC = mi_S; d_c_exp = mi_S;
+                        if (mi_Rd == 4'd13 || mi_Rd == 4'd15 ||
+                            mi_Rn == 4'd13 || mi_exp_undef)
+                            cls = CLS_UNDEF;
+                    end
+                end
+                5'b00100: begin // EOR;  TEQ when Rd==15 && S
+                    d_alu_op = ALU_EOR;
+                    if (mi_Rd == 4'd15 && mi_S) begin       // TEQ: flags only
+                        d_setflags = 1'b1;
+                        d_wN = 1'b1; d_wZ = 1'b1; d_wC = 1'b1; d_c_exp = 1'b1;
+                        if (mi_Rn == 4'd13 || mi_Rn == 4'd15 || mi_exp_undef)
+                            cls = CLS_UNDEF;
+                    end else begin
+                        d_wr_en    = 1'b1;
+                        d_setflags = mi_S;
+                        d_wN = mi_S; d_wZ = mi_S; d_wC = mi_S; d_c_exp = mi_S;
+                        if (mi_Rd == 4'd13 || (mi_Rd == 4'd15 && !mi_S) ||
+                            mi_Rn == 4'd13 || mi_Rn == 4'd15 || mi_exp_undef)
+                            cls = CLS_UNDEF;
+                    end
+                end
+                5'b01000: begin // ADD;  CMN when Rd==15 && S;  SP form Rn==13
+                    d_alu_op = ALU_ADD;
+                    if (mi_Rd == 4'd15 && mi_S) begin       // CMN: flags only
+                        d_setflags = 1'b1;
+                        d_wN = 1'b1; d_wZ = 1'b1; d_wC = 1'b1; d_wV = 1'b1;
+                        if (mi_Rn == 4'd15 || mi_exp_undef)
+                            cls = CLS_UNDEF;
+                    end else if (mi_Rn == 4'd13) begin      // ADD (SP plus imm)
+                        d_wr_en    = 1'b1;
+                        d_setflags = mi_S;
+                        d_wN = mi_S; d_wZ = mi_S; d_wC = mi_S; d_wV = mi_S;
+                        if (mi_Rd == 4'd15 || mi_exp_undef) // d==13 is legal
+                            cls = CLS_UNDEF;
+                    end else begin                          // ADD T3
+                        d_wr_en    = 1'b1;
+                        d_setflags = mi_S;
+                        d_wN = mi_S; d_wZ = mi_S; d_wC = mi_S; d_wV = mi_S;
+                        if (mi_Rd == 4'd13 || mi_Rd == 4'd15 ||
+                            mi_Rn == 4'd15 || mi_exp_undef)
+                            cls = CLS_UNDEF;
+                    end
+                end
+                5'b01010: begin // ADC (no redirects: d/n in {13,15} -> UNDEF)
+                    d_alu_op   = ALU_ADC;
+                    d_wr_en    = 1'b1;
+                    d_setflags = mi_S;
+                    d_wN = mi_S; d_wZ = mi_S; d_wC = mi_S; d_wV = mi_S;
+                    if (mi_Rd == 4'd13 || mi_Rd == 4'd15 ||
+                        mi_Rn == 4'd13 || mi_Rn == 4'd15 || mi_exp_undef)
+                        cls = CLS_UNDEF;
+                end
+                5'b01011: begin // SBC (no redirects)
+                    d_alu_op   = ALU_SBC;
+                    d_wr_en    = 1'b1;
+                    d_setflags = mi_S;
+                    d_wN = mi_S; d_wZ = mi_S; d_wC = mi_S; d_wV = mi_S;
+                    if (mi_Rd == 4'd13 || mi_Rd == 4'd15 ||
+                        mi_Rn == 4'd13 || mi_Rn == 4'd15 || mi_exp_undef)
+                        cls = CLS_UNDEF;
+                end
+                5'b01101: begin // SUB;  CMP when Rd==15 && S;  SP form Rn==13
+                    d_alu_op = ALU_SUB;
+                    if (mi_Rd == 4'd15 && mi_S) begin       // CMP: flags only
+                        d_setflags = 1'b1;
+                        d_wN = 1'b1; d_wZ = 1'b1; d_wC = 1'b1; d_wV = 1'b1;
+                        if (mi_Rn == 4'd15 || mi_exp_undef)
+                            cls = CLS_UNDEF;
+                    end else if (mi_Rn == 4'd13) begin      // SUB (SP minus imm)
+                        d_wr_en    = 1'b1;
+                        d_setflags = mi_S;
+                        d_wN = mi_S; d_wZ = mi_S; d_wC = mi_S; d_wV = mi_S;
+                        if (mi_Rd == 4'd15 || mi_exp_undef) // d==13 is legal
+                            cls = CLS_UNDEF;
+                    end else begin                          // SUB T3
+                        d_wr_en    = 1'b1;
+                        d_setflags = mi_S;
+                        d_wN = mi_S; d_wZ = mi_S; d_wC = mi_S; d_wV = mi_S;
+                        if (mi_Rd == 4'd13 || mi_Rd == 4'd15 ||
+                            mi_Rn == 4'd15 || mi_exp_undef)
+                            cls = CLS_UNDEF;
+                    end
+                end
+                5'b01110: begin // RSB (no redirects: d/n in {13,15} -> UNDEF)
+                    d_alu_op   = ALU_RSB;
+                    d_wr_en    = 1'b1;
+                    d_setflags = mi_S;
+                    d_wN = mi_S; d_wZ = mi_S; d_wC = mi_S; d_wV = mi_S;
+                    if (mi_Rd == 4'd13 || mi_Rd == 4'd15 ||
+                        mi_Rn == 4'd13 || mi_Rn == 4'd15 || mi_exp_undef)
+                        cls = CLS_UNDEF;
+                end
+                endcase
             end else if (ir[15:11] == 5'b11111 && ir[10:8] == 3'b000 &&
                          ir[6:4] == 3'b101 && ir[3:0] == 4'b1111) begin
                 // LDR (literal) .W: hw1 = 11111 000 U 101 1111, hw2 = Rt imm12.
@@ -1438,7 +1663,10 @@ module arm_core (
                         if (d_setflags && !d_pc_write) begin
                             if (d_wN) n_flag <= exec_result[31];
                             if (d_wZ) z_flag <= (exec_result == 32'd0);
-                            if (d_wC) c_flag <= alu_carry;
+                            // Logical / MOV / MVN / TST / TEQ take C from the
+                            // modified-immediate expansion; arithmetic takes
+                            // the ALU carry-out.
+                            if (d_wC) c_flag <= d_c_exp ? mi_carry : alu_carry;
                             if (d_wV) v_flag <= alu_ovf;
                         end
                     end

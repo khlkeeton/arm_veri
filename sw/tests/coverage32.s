@@ -13,10 +13,20 @@
 @   [5] ldr.w literal                (forward small, backward, offset > 1020
 @                                     proving imm12, and LoadWritePC via
 @                                     ldr.w pc)
+@   [6] data processing (modified immediate): the ten Table A5-10 ops with
+@                                     the MOV/MVN/TST/TEQ/CMN/CMP aliases,
+@                                     all four expansion pattern classes +
+@                                     rotations, flag rules (expansion carry
+@                                     for logicals, AddWithCarry for
+@                                     arithmetic) and the ADD/SUB SP forms.
+@                                     Ground truth from the literal pool.
 @
-@ Only UNCONDITIONAL B/BL .W are decoded among branches, so every conditional
-@ branch below targets a label within 16-bit range; the far entry jump is the
-@ only 32-bit branch besides the .W forms under test.
+@ Only UNCONDITIONAL B/BL .W are decoded among branches, and gas promotes a
+@ far conditional B<cond> to the undecoded B<cond>.W — so every conditional
+@ branch below stays within its +-256 range and targets a trampoline:
+@ blocks [1]-[5] share .Lfailtr, block [6] uses local .L6a/.L6b/.L6c. Each
+@ trampoline hops to fail with a plain 16-bit B (11-bit offset, +-2048).
+@ The far entry jump (b.w .Lmain) is the only other 32-bit branch.
 @
 @ imm32 = SignExtend(S:I1:I2:imm10:imm11:'0'), S=ir[10], imm10=ir[9:0],
 @ J1=ir2[13], J2=ir2[11], imm11=ir2[10:0], I1=~(J1^S), I2=~(J2^S).
@@ -54,7 +64,7 @@ reset:
     movs r0, #99          @ skipped by the branch
 .Lb1t:
     cmp  r0, #1
-    bne  fail
+    bne  .Lfailtr
 
     @ [2] b.w backward loop: subs/beq exit, b.w loops while r1 != 0.
     movs r1, #3
@@ -64,13 +74,13 @@ reset:
     b.w  .Lb2l            @ backward b.w (S=1)
 .Lb2d:
     cmp  r1, #0
-    bne  fail
+    bne  .Lfailtr
 
     @ [3] bl.w forward into a subroutine that returns via bx lr.
     movs r0, #0
     bl.w .Lb3s
     cmp  r0, #42          @ subroutine must have set r0 = 42
-    bne  fail
+    bne  .Lfailtr
     b    .Lb3n
 .Lb3s:
     movs r0, #42
@@ -84,12 +94,12 @@ reset:
     movt r0, #0xABCD      @ r0 = 0xABCD1234 (low halfword overwritten)
     ldr.w r1, .Lexp4
     cmp  r0, r1
-    bne  fail
+    bne  .Lfailtr
     movw r2, #0x005A
     movt r2, #0x00FF      @ r2 = 0x00FF005A (low halfword preserved)
     ldr.w r3, .Lexp4b
     cmp  r2, r3
-    bne  fail
+    bne  .Lfailtr
 
     @ [5] LDR (literal) .W: forward small, backward, far (> 1020 bytes, so
     @ the offset must be imm12, not imm8*4), then LoadWritePC.
@@ -100,19 +110,140 @@ reset:
 .Lw5ent:
     ldr.w r0, .Lw5a       @ forward, small offset
     cmp  r0, #0x5A
-    bne  fail
+    bne  .Lfailtr
     ldr.w r0, .Lw5pool    @ backward (negative offset, U=0)
     cmp  r0, #0xA5
-    bne  fail
+    bne  .Lfailtr
     ldr.w r0, .Lw5far     @ forward offset > 1020 (imm12 path)
     cmp  r0, #0x3C
-    bne  fail
+    bne  .Lfailtr
     ldr.w pc, .Lw5pc      @ LoadWritePC: PC = word|1 -> .Lw5tgt
     movs r0, #99          @ skipped by the loaded branch
 .Lw5tgt:
     movs r2, #7
     cmp  r2, #7
-    bne  fail
+    bne  .Lfailtr
+
+    @ Shared fail trampoline for blocks [1]-[5]. A conditional B<cond> carries
+    @ only an 8-bit offset (+-256 bytes), and block [6] pushes fail past that,
+    @ so those conditionals branch here and this single instruction hops on to
+    @ fail. Block [6]'s own conditionals use the same trick with their local
+    @ trampolines (.L6a/.L6b/.L6c below). The plain 16-bit unconditional B has
+    @ an 11-bit offset (+-2048), so 'b fail' (~262 bytes) is comfortably in range.
+    b      .Ltrskip
+.Lfailtr:
+    b      fail
+.Ltrskip:
+
+    @ ---- [6] Data processing (modified immediate), Table A5-10 ----
+    @ hw1 = 11110 i op S Rn, hw2 = 0 imm3 Rd imm8; imm12 = i:imm3:imm8.
+    @ Every conditional branch below stays within 16-bit range and targets a
+    @ local trampoline (b fail): gas would otherwise promote far conditional
+    @ branches to the undecoded .W form.
+    @ 6a: logical ops (S=0), '00'-pattern immediates.
+    movw r0, #0x00F0
+    and.w  r1, r0, #0x003C
+    cmp    r1, #0x30
+    bne    .L6ta
+    orr.w  r1, r0, #0x000F
+    cmp    r1, #0xFF
+    bne    .L6ta
+    eor.w  r1, r0, #0x003C
+    cmp    r1, #0xCC
+    bne    .L6ta
+    bic.w  r1, r0, #0x00F0
+    cmp    r1, #0
+    bne    .L6ta
+    orn.w  r1, r0, #0x000F
+    ldr.w  r2, .Lexp6orn
+    cmp    r1, r2
+    bne    .L6ta
+    b      .L6b
+.L6ta:
+    b      fail
+.L6b:
+    @ 6b: MOV/MVN aliases + expansion patterns (constants movw cannot hold).
+    mov.w  r1, #0x77777777
+    ldr.w  r2, .Lexp6a
+    cmp    r1, r2
+    bne    .L6tb
+    mov.w  r1, #0x00770077
+    ldr.w  r2, .Lexp6b
+    cmp    r1, r2
+    bne    .L6tb
+    mov.w  r1, #0x77007700
+    ldr.w  r2, .Lexp6c
+    cmp    r1, r2
+    bne    .L6tb
+    mvn.w  r1, #0
+    cmp    r1, #-1
+    bne    .L6tb
+    b      .L6c
+.L6tb:
+    b      fail
+.L6c:
+    @ 6c: flag-setting forms.  Logical: C from the expansion (rot 8 -> 1,
+    @ rot 31 -> 0, '00'-pattern -> carry-in passthrough), V unchanged.
+    movs.w r1, #0x80000000     @ rot 8: N=1 Z=0 C=1
+    bpl    .L6tc               @ fail if N=0
+    beq    .L6tc               @ fail if Z=1
+    bcc    .L6tc               @ fail if C=0
+    movs.w r1, #0x00000100     @ rot 31: C=0 (rotation carry-out)
+    bcs    .L6tc
+    movs.w r2, #0x00000080     @ '00' pattern: C passes through (stays 0)
+    bcs    .L6tc
+    movw   r3, #0x0030
+    tst.w  r3, #0x00C0         @ 0x30 & 0xC0 = 0 -> Z=1
+    bne    .L6tc
+    teq.w  r3, #0x0030         @ 0x30 ^ 0x30 = 0 -> Z=1
+    bne    .L6tc
+    @ 6d: arithmetic: C/V from AddWithCarry; CMN overflow, CMP borrow.
+    mov.w  r3, #0x80000000
+    cmn.w  r3, #0x80000000     @ wraps to 0: Z=1 C=1 V=1 N=0
+    bne    .L6tc
+    bcc    .L6tc
+    bvc    .L6tc
+    movw   r3, #0x0030
+    cmp.w  r3, #0x0031         @ borrow: N=1 C=0 V=0
+    bcs    .L6tc               @ fail if C=1
+    bvs    .L6tc               @ fail if V=1
+    @ 6e: plain arithmetic + carry chain.
+    movw   r3, #0x000A
+    add.w  r4, r3, #0x0005
+    cmp    r4, #15
+    bne    .L6tc
+    sub.w  r4, r3, #0x0003
+    cmp    r4, #7
+    bne    .L6tc
+    rsb.w  r4, r3, #0x0003     @ 3 - 10 = -7
+    cmp    r4, #-7
+    bne    .L6tc
+    mvn.w  r4, #0              @ 0xFFFFFFFF
+    adds.w r4, r4, #1          @ wraps: 0, C=1, Z=1
+    bne    .L6tc
+    bcc    .L6tc
+    adcs.w r5, r4, #0x0001     @ 0 + 1 + 1 = 2
+    cmp    r5, #2
+    bne    .L6tc
+    movs.w r4, #0x00000001     @ '00' pattern: C passthrough (1 from the cmp)
+    sbcs.w r5, r4, #0x0002     @ 1 - 2 - !1 = -1; borrow-out C=0
+    bcs    .L6tc
+    cmp    r5, #-1             @ gas rewrites to cmn.w r5, #1 -> 0, Z=1
+    bne    .L6tc
+    @ 6f: ADD/SUB (SP +- immediate) T3 — d==13 is legal in this form.
+    add.w  r5, sp, #8          @ r5 = sp+8
+    sub.w  sp, sp, #8          @ sp -= 8 (legal d==13)
+    add.w  r6, sp, #8          @ r6 = original sp
+    add.w  r7, r6, #8          @ r7 = orig_sp + 8 == r5
+    cmp    r5, r7              @ 16-bit CMP reg (gas keeps it 2 bytes; a
+                               @ 2-operand sub would promote to an undecoded
+                               @ SUB .W, so the compare is done via add.w+cmp)
+    bne    .L6tc
+    add.w  sp, sp, #8          @ restore sp
+    b      .L6end
+.L6tc:
+    b      fail
+.L6end:
 
     b    pass
 
@@ -143,3 +274,12 @@ pass:
     .space 2000           @ keeps .Lw5far beyond the 1020-byte imm8*4 range
 .Lw5far:
     .long 0x3C
+    .align 2
+.Lexp6orn:
+    .long 0xFFFFFFF0
+.Lexp6a:
+    .long 0x77777777
+.Lexp6b:
+    .long 0x00770077
+.Lexp6c:
+    .long 0x77007700

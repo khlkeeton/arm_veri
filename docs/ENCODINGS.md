@@ -254,7 +254,9 @@ Within the 32-bit space, `op1 = ir[12:11]` and `op2 = ir[10:4]` select the class
 (Table A5-9). Phase 5 decodes so far: the **Branches & miscellaneous control**
 group's unconditional B/BL `.W` (`op1=10`, i.e. `ir[15:11]=11110`, branch
 sub-class flagged by `ir2[15]=1`), **MOVW/MOVT** (`ir[15:11]=11110`,
-`ir[9:4]=100100`/`101100`), and **LDR (literal) `.W`** (`ir[15:11]=11111`,
+`ir[9:4]=100100`/`101100`), **data processing (modified immediate)**
+(`ir[15:11]=11110`, `ir[10]=i`, `ir[9:5]` = one of the ten Table A5-10 ops),
+and **LDR (literal) `.W`** (`ir[15:11]=11111`,
 `ir[10:8]=000`, `ir[7]=U`, `ir[6:4]=101`, `ir[3:0]=1111`). Every other 32-bit
 encoding stays UNDEFINED.
 
@@ -322,18 +324,148 @@ halts PCFAULT). Verified bytes: `ldr.w r4, +4` = `f8df 4000`,
 `ldr.w r5, [pc,#-4]` = `f85f 5004`, `ldr.w ip, +6` = `f8df c006`,
 `ldr.w pc, +2` = `f8df f002`.
 
+### Data processing (modified immediate) — Table A5-10  (phase 5 step 3)
+
+The `11110` group's largest sub-class: ten arithmetic/logical ops over a
+12-bit "modified" immediate, plus the MOV/MVN/TST/TEQ/CMN/CMP aliases and the
+ADD/SUB SP-relative forms. All share one shell:
+
+```
+ir  (hw1): 11110 i op[4:0] S Rn[3:0]     ir[15:11]=11110, ir[10]=i,
+                                          ir[9:5]=op, ir[4]=S, ir[3:0]=Rn
+ir2 (hw2): 0 imm3[2:0] Rd[3:0] imm8[7:0]  hw2[15] fixed 0, Rd = hw2[11:8]
+imm12 = i:imm3:imm8 = ir[10] : ir2[14:12] : ir2[7:0]
+```
+
+Every allocated op has `op[4]=0`, so none can collide with MOVW/MOVT/ADDW/SUBW
+(`op[5]=1`) or the branch arm (`ir2[15]=1`). Decode order inside the `11110`
+group: **branch** (`ir2[15]==1`) → **MOVW** (`ir[9:4]==100100`) → **MOVT**
+(`ir[9:4]==101100`) → **modified immediate** (`op` allocated below) → UNDEF.
+
+**Allocated `op` (hw1[9:5])**. `imm32` = ThumbExpandImm_C(imm12) below; N/Z
+always come from the result (`result<31>` / `IsZeroBit`); the C/V column gives
+the source when `S=1` (the 32-bit forms honour S unconditionally — no
+`!InITBlock()` restriction in their preambles):
+
+| op | instruction | Rd = | C / V source |
+|----|-------------|------|--------------|
+| `00000` | AND | `Rn & imm32` | C = expansion carry; V unchanged |
+| `00001` | BIC | `Rn & ~imm32` | C = expansion carry; V unchanged |
+| `00010` | ORR | `Rn \| imm32` | C = expansion carry; V unchanged |
+| `00011` | ORN | `Rn \| ~imm32` | C = expansion carry; V unchanged |
+| `00100` | EOR | `Rn ^ imm32` | C = expansion carry; V unchanged |
+| `01000` | ADD | `Rn + imm32` | AddWithCarry(Rn, imm32, '0') |
+| `01010` | ADC | `Rn + imm32 + C` | AddWithCarry(Rn, imm32, C) |
+| `01011` | SBC | `Rn − imm32 − NOT(C)` | AddWithCarry(Rn, ~imm32, C) |
+| `01101` | SUB | `Rn − imm32` | AddWithCarry(Rn, ~imm32, '1') |
+| `01110` | RSB | `imm32 − Rn` | AddWithCarry(~Rn, imm32, '1') |
+
+The logical family (AND/BIC/ORR/ORN/EOR) never writes V and takes C from the
+immediate expansion; the arithmetic family (ADD/ADC/SBC/SUB/RSB) and the
+CMN/CMP aliases take C/V from AddWithCarry (§A7.7 pseudocode).
+
+**Aliases & redirects** (same shell, different semantics; tested in this order
+per op):
+
+| shell op | condition | becomes | effect |
+|----------|-----------|---------|--------|
+| ORR `00010` | `Rn==1111` | **MOV** | `Rd = imm32` (bypasses ALU, `d_res_cls=5`) |
+| ORN `00011` | `Rn==1111` | **MVN** | `Rd = ~imm32` (`d_res_cls=6`) |
+| AND `00000` | `Rd==1111 && S` | **TST** | flags only, result discarded |
+| EOR `00100` | `Rd==1111 && S` | **TEQ** | flags only |
+| ADD `01000` | `Rd==1111 && S` | **CMN** | flags only |
+| SUB `01101` | `Rd==1111 && S` | **CMP** | flags only |
+| ADD `01000` | `Rn==1101` (not CMN) | **ADD (SP + imm) T3** | `Rd==13` legal |
+| SUB `01101` | `Rn==1101` (not CMP) | **SUB (SP − imm) T3** | `Rd==13` legal |
+
+The compare/test redirect (`Rd==1111 && S`) is tested *before* the SP form, so
+`cmp.w sp, #8` (Rn=13) is a valid CMP with SP as the source.
+
+**ThumbExpandImm_C(imm12)** (§A5.3.2, cross-checked against gas — probe 13/18):
+
+- `imm12<11:10> == '00'` → a byte-pattern constant selected by `imm3<1:0>`
+  (= `imm12<9:8>`, since i=0 and imm3<2>=0 in this branch), XX = imm8:
+
+  | `imm3<1:0>` | imm32 |
+  |-------------|-------|
+  | `00` | `0x000000XX` |
+  | `01` | `0x00XX00XX` |
+  | `10` | `0xXX00XX00` |
+  | `11` | `0xXXXXXXXX` |
+
+  `imm8 == 0` with `imm3<1:0> != 00` is UNPREDICTABLE → UNDEF (imm12 ∈
+  {0x100, 0x200, 0x300}; imm12=0 is legal → 0). **Carry-out = carry-in
+  (APSR.C) passed through unchanged.**
+
+- otherwise → a rotation: `imm32 = ROR(ZeroExtend('1':imm12<6:0>, 32),
+  imm12<11:7>)`. The unrotated value is `0x80 | imm12<6:0>` (note
+  `'1':0000000 = 0x80`, **not** 0x81); the rotate amount `imm12<11:7>` is
+  8..31 in this branch. **Carry-out = imm32<31>** (ROR_C), which is 1 only
+  when the rotate amount == 8.
+
+**UNDEF corners** (UNPREDICTABLE register combinations → UNDEF halt; every
+form additionally UNDEFs on the expansion corner above, `mi_exp_undef`):
+
+| form | UNDEF when |
+|------|-----------|
+| AND / EOR (not TST/TEQ) | `Rd==13`, or `Rd==15 && S==0`, or `Rn∈{13,15}` |
+| BIC / ADC / SBC / RSB | `Rd∈{13,15}` or `Rn∈{13,15}` |
+| ORR / ORN (not MOV/MVN) | `Rd∈{13,15}` or `Rn==13` |
+| MOV / MVN | `Rd∈{13,15}` |
+| TST / TEQ | `Rn∈{13,15}` |
+| CMN / CMP | `Rn==15` (SP as source is legal) |
+| ADD / SUB (not SP form) | `Rd==13`, or `Rd==15 && S==0`, or `Rn==15` |
+| ADD / SUB (SP form, Rn==13) | `Rd==15` only (`Rd==13` legal) |
+
+Verified bytes (gas 13.2, probe 18; objdump drops the `.w` on orn/rsb/teq —
+no 16-bit form exists — but the encodings are 32-bit):
+
+| instruction | bytes | note |
+|-------------|-------|------|
+| `and.w r1, r1, #8` | `f001 0108` | op=00000, S=0 |
+| `ands.w r2, r1, #8` | `f011 0208` | S=1, Rd=2 |
+| `bic.w r1, r1, #8` | `f021 0108` | op=00001 |
+| `orr.w r1, r1, #8` | `f041 0108` | op=00010 |
+| `orn r1, r1, #8` | `f061 0108` | op=00011 |
+| `eor.w r1, r1, #8` | `f081 0108` | op=00100 |
+| `add.w r1, r1, #8` | `f101 0108` | op=01000 |
+| `adc.w r1, r1, #8` | `f141 0108` | op=01010 |
+| `sbc.w r1, r1, #8` | `f161 0108` | op=01011 |
+| `sub.w r1, r1, #8` | `f1a1 0108` | op=01101 |
+| `rsb r1, r1, #8` | `f1c1 0108` | op=01110 |
+| `mov.w r1, #8` | `f04f 0108` | ORR shell, Rn=1111 |
+| `movs.w r1, #8` | `f05f 0108` | S=1 |
+| `mvn.w r1, #8` | `f06f 0108` | ORN shell, Rn=1111 |
+| `tst.w r1, #8` | `f011 0f08` | AND shell, Rd=1111, S=1 |
+| `teq r1, #8` | `f091 0f08` | EOR shell, Rd=1111 |
+| `cmn.w r1, #8` | `f111 0f08` | ADD shell, Rd=1111 |
+| `cmp.w r1, #8` | `f1b1 0f08` | SUB shell, Rd=1111 |
+| `add.w r0, sp, #8` | `f10d 0008` | SP form, Rn=1101 |
+| `sub.w sp, sp, #8` | `f1ad 0d08` | SP form, Rd=13 legal |
+| `cmp.w sp, #8` | `f1bd 0f08` | CMP redirect beats SP form |
+| `mov.w r1, #0x77777777` | `f04f 3177` | imm3=011 → 0xXXXXXXXX |
+| `mov.w r1, #0x00770077` | `f04f 1177` | imm3=001 → 0x00XX00XX |
+| `mov.w r1, #0x80000000` | `f04f 4100` | rot 8 → carry-out 1 |
+| `mov.w r1, #0x100` | `f44f 7180` | i=1, rot 31 |
+
+**gas pitfalls** (unified syntax, `-mcpu=cortex-m3`): a 2-operand `sub rX, rY`
+promotes to the undecoded 32-bit `sub.w` (`0xEBxx`), while `add`/`cmp`-reg stay
+16-bit — software tests must avoid promoted forms. `cmp rX, #-N` is rewritten
+to `cmn.w rX, #N` (decoded). Far conditional branches promote to `b<c>.w`
+(undecoded), so tests keep them within the ±256 range via trampolines.
+
 ### Still UNDEF in the 32-bit space (later phase-5 steps)
 
-Modified immediate (`adds.w`/`movs.w`-family `0xF0xx`–`0xF5xx`), plain binary
-immediate (ADDW/SUBW `0xF2xx`/`F3xx`/`F5xx` non-MOVW), LDR/STR single &
-SP-relative (`.W`), LDM/STM (`.W`), data-processing (shifted register),
-multiply/divide, conditional `B<c>.W` (T3), MSR/MRS/hints/UDF (the rest of the
-branches-&-misc group). The decoder's `default` arm UNDEFs all of these.
+Plain binary immediate (ADDW/SUBW `0xF2xx`/`F3xx`/`F5xx` non-MOVW), LDR/STR
+single & SP-relative (`.W`), LDM/STM (`.W`), data-processing (shifted
+register), multiply/divide, conditional `B<c>.W` (T3), MSR/MRS/hints/UDF (the
+rest of the branches-&-misc group). The decoder's `default` arm UNDEFs all of
+these.
 
 ## Deferred (later phases)
 
 - Remaining 32-bit (`.W`) encodings — see "32-bit Thumb-2 encodings" above for
-  what phase 5 decoded so far (unconditional B/BL `.W`, MOVW/MOVT, LDR literal
-  `.W`) and what is still UNDEF.
+  what phase 5 decoded so far (unconditional B/BL `.W`, MOVW/MOVT, modified
+  immediate, LDR literal `.W`) and what is still UNDEF.
 - ADR (PC-relative, `Align(PC,4)` base) — rare; software uses LDR literal.
 - Exception model (SVC/BKPT become real exceptions), NVIC, MPU.
