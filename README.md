@@ -95,8 +95,9 @@ The regression runner (`scripts/run_tests.sh`) executes every test declared in
 `scripts/tests.list`, prints a per-test PASS/FAIL summary and exits non-zero if any
 test fails — the same script is used locally and in CI.
 
-Software (`S|`) tests are pure 16-bit Thumb programs assembled with the Arm
-toolchain and loaded into the SoC ROM by `tb/tb_soc.v`. Each test signals its
+Software (`S|`) tests are Thumb programs assembled with the Arm toolchain and loaded
+into the SoC ROM by `tb/tb_soc.v` (16-bit for phases 3–4; `coverage32` adds the first
+32-bit Thumb-2 cases in phase 5). Each test signals its
 result by printing four bytes — `PASS` or `FAIL` — to the debug UART at
 `0x4000_0000`; the harness ends the simulation on the fourth byte. An early
 core halt (any cause), a missing marker, or the cycle cap (4 000 000 cycles)
@@ -129,7 +130,7 @@ log artifacts are uploaded when a test fails.
 | 2 | SoC bus, ROM/SRAM/UART memory system | B3.1 | ✅ done |
 | 3 | CPU core: fetch/decode/execute, 16-bit Thumb subset | A4, A5.2 | ✅ done |
 | 4 | Full 16-bit Thumb instruction set | A5.2, A7 | ✅ done |
-| 5 | 32-bit Thumb-2 instruction set | A5.3, A7 | planned |
+| 5 | 32-bit Thumb-2 instruction set | A5.3, A7 | 🚧 in progress |
 | 6 | System level: SCS registers, SysTick, NVIC | B3.2–B3.4 | planned |
 | 7 | Exception model: vectors, stacking, priorities, faults | B1.5, B3 | planned |
 | 8 | System instructions (MRS/MSR, hints, SVC/BKPT), CPUID | B4, B5 | planned |

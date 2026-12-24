@@ -1,4 +1,4 @@
-# Verified 16-bit Thumb Encodings (Phases 3–4 reference)
+# Verified Thumb Encodings (Phases 3–5 reference)
 
 Ground truth for the `arm_core` decoder. Every encoding below was cross-checked
 two ways:
@@ -199,7 +199,7 @@ assembly afterwards. `sw/tests/coverage16.s` block [8] uses the
 | CBZ  | `1011 0 0 i[9] 1 imm5[7:3] Rn[2:0]` | target=(epc+4)+ZeroExtend(i:imm5:'0'); forward reach ≤ +126 bytes |
 | CBNZ | `1011 1 0 i 1 imm5 Rn` | same, branch iff Rn!=0 |
 | BX / BLX | see Group 010001 | |
-| B / B<cond> .W (T3/T4) | 32-bit | deferred — core UNDEFs ir[15:11] ≥ 11101 |
+| B .W / BL .W (uncond, T4) | 32-bit | **phase 5** — see "32-bit Thumb-2" below. Conditional `B<c>.W` (T3) still UNDEF. |
 
 cond codes (Table A7-1): `0000` EQ, `0001` NE, `0010` CS/HS, `0011` CC/LO,
 `0100` MI, `0101` PL, `0110` VS, `0111` VC, `1000` HI, `1001` LS, `1010` GE,
@@ -239,10 +239,55 @@ LSL(IT<4:0>,1)`. The condition of the instruction at block position p uses
 
 `sxtb r0,r1`=`0xb248`, `rev r0,r1`=`0xba08`. ✓
 
+## 32-bit Thumb-2 encodings  (phase 5, §A5.3)
+
+**Dispatch (§A5.1):** a halfword with `ir[15:11] ∈ {11101, 11110, 11111}` is the
+*first* halfword of a 32-bit instruction; the core fetches the second halfword at
+`epc+2` (states `S_FETCH2`/`S_FETCH2_W`) into `ir2` before decoding. `regs[15]` is
+advanced only once (to `epc+2`), so the execute-time PC view stays `epc+2` and
+PC-read / branch base remain `epc+4` — identical to the 16-bit convention.
+
+Within the 32-bit space, `op1 = ir[12:11]` and `op2 = ir[10:4]` select the class
+(Table A5-9). Phase 5 step 1 decodes only the **Branches & miscellaneous control**
+group (`op1=10`, i.e. `ir[15:11]=11110`, branch sub-class flagged by `ir2[15]=1`);
+every other 32-bit encoding stays UNDEFINED.
+
+### B .W / BL .W (unconditional, encoding T4)
+
+Two halfwords, verified against gas and the §A7.7 B/BL "Encoding T4" diagrams:
+
+```
+ir  (hw1): 11110 S imm10[9:0]          ir[15:11]=11110, ir[10]=S, ir[9:0]=imm10
+ir2 (hw2): 1  b  J1  1  J2  imm11[10:0]
+           [15][14][13][12][11][10:0]   b = 0 for B, 1 for BL; [15] and [12] fixed 1
+```
+
+Offset (DDI0403E.e B/BL Operation): `I1 = NOT(J1 EOR S)`, `I2 = NOT(J2 EOR S)`,
+`imm32 = SignExtend(S:I1:I2:imm10:imm11:'0', 25)`; target = `(epc+4) + imm32`.
+Range −16777216 .. +16777214 (even). BL also sets `LR = (epc+4)<31:1>:'1'`
+(= `(epc+4)|1`, the return address with the Thumb bit). Inside a non-last IT slot
+is UNPREDICTABLE → the core halts UNDEF.
+
+Verified bytes (gas 13.2, `coverage32.s`):
+
+| instruction | bytes | offset check |
+|-------------|-------|--------------|
+| `b.w +2`    | `f000 b801` | S=0, imm11=1 → +2 |
+| `b.w −8`    | `f7ff bffc` | S=1, imm10=1023, imm11=2044 → −8 |
+| `b.w +4100` | `f001 b802` | imm10=1, imm11=2 → +4100 (exercises imm10) |
+| `bl.w +6`   | `f000 f803` | imm11=3 → +6, LR=(base)\|1 |
+
+### Still UNDEF in the 32-bit space (later phase-5 steps)
+
+Modified immediate (`adds.w`/`movw`-family `0xF1xx`/`0xF2xx`/`0xF4xx`), plain
+binary immediate, LDR/STR single & literal (`.W`), LDM/STM (`.W`), data-processing
+(shifted register), multiply/divide, conditional `B<c>.W` (T3), MSR/MRS/hints/UDF
+(the rest of the branches-&-misc group). The decoder's `default` arm UNDEFs all of
+these; `coverage32.s` only exercises the unconditional B/BL `.W` path.
+
 ## Deferred (later phases)
 
-- 32-bit (`.W`) encodings — per-instruction T2/T3/T4 forms; the decoder
-  currently UNDEFs any halfword with ir[15:11] ≥ 11101. Software tests stay
-  pure 16-bit (enforced by `scripts/check_sw.sh`-style scans in the runner).
+- Remaining 32-bit (`.W`) encodings — see "32-bit Thumb-2 encodings" above for
+  what phase 5 step 1 decoded (unconditional B/BL `.W`) and what is still UNDEF.
 - ADR (PC-relative, `Align(PC,4)` base) — rare; software uses LDR literal.
 - Exception model (SVC/BKPT become real exceptions), NVIC, MPU.

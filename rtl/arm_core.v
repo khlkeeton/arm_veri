@@ -90,22 +90,26 @@ module arm_core (
                      HALT_BUSERR = 3'b110;   // bus error response
 
     // ---- FSM states ----
-    localparam [3:0] S_RST_SP   = 4'd0,
-                     S_RST_SP_W = 4'd1,
-                     S_RST_PC   = 4'd2,
-                     S_RST_PC_W = 4'd3,
-                     S_FETCH    = 4'd4,
-                     S_FETCH_W  = 4'd5,
-                     S_EXEC     = 4'd6,
-                     S_LDR_REQ  = 4'd7,
-                     S_LDR_W    = 4'd8,
-                     S_STR_REQ  = 4'd9,
-                     S_STR_W    = 4'd10,
-                     S_BT_REQ   = 4'd11,
-                     S_BT_W     = 4'd12,
-                     S_BT_WB    = 4'd13,
-                     S_HALT     = 4'd14,
-                     S_DEC      = 4'd15;
+    // (5-bit: the 32-bit Thumb path adds a second halfword fetch, S_FETCH2 /
+    //  S_FETCH2_W, after S_FETCH_W detects ir[15:11] in {11101,11110,11111}.)
+    localparam [4:0] S_RST_SP    = 5'd0,
+                     S_RST_SP_W  = 5'd1,
+                     S_RST_PC    = 5'd2,
+                     S_RST_PC_W  = 5'd3,
+                     S_FETCH     = 5'd4,
+                     S_FETCH_W   = 5'd5,
+                     S_EXEC      = 5'd6,
+                     S_LDR_REQ   = 5'd7,
+                     S_LDR_W     = 5'd8,
+                     S_STR_REQ   = 5'd9,
+                     S_STR_W     = 5'd10,
+                     S_BT_REQ    = 5'd11,
+                     S_BT_W      = 5'd12,
+                     S_BT_WB     = 5'd13,
+                     S_HALT      = 5'd14,
+                     S_DEC       = 5'd15,
+                     S_FETCH2    = 5'd16,   // 32-bit: request second halfword
+                     S_FETCH2_W  = 5'd17;   // 32-bit: sample second halfword
 
     // ---- instruction classes (decode result) ----
     localparam [2:0] CLS_ALU    = 3'd0,  // single-cycle ALU / branch / misc
@@ -146,6 +150,27 @@ module arm_core (
     // =========================================================================
     reg  [15:0] ir_r;
     wire [15:0] ir = ir_r;
+    // Second halfword of a 32-bit Thumb instruction (ir[15:11] in
+    // {11101,11110,11111}). Only meaningful after S_FETCH2_W; stale otherwise
+    // (16-bit decodes never read it).
+    reg  [15:0] ir2_r;
+    wire [15:0] ir2 = ir2_r;
+
+    // Halfword currently presented by the bus (lane-select per §A3.3), and the
+    // 32-bit dispatch predicate on it (DDI0403E.e §A5.1: hw1[15:11] in
+    // {11101,11110,11111} => first halfword of a 32-bit instruction).
+    wire [15:0] fetch_hw   = m_addr[1] ? m_rdata[31:16] : m_rdata[15:0];
+    wire        fetch_is32 = (fetch_hw[15:11] == 5'b11101) ||
+                             (fetch_hw[15:11] == 5'b11110) ||
+                             (fetch_hw[15:11] == 5'b11111);
+
+    // 32-bit B/BL .W branch offset (Table A5-13 / B/BL encoding T4):
+    //   imm32 = SignExtend(S:I1:I2:imm10:imm11:'0', 25)
+    //   S = ir[10], imm10 = ir[9:0], J1 = ir2[13], J2 = ir2[11],
+    //   imm11 = ir2[10:0], I1 = ~(J1^S), I2 = ~(J2^S).
+    wire [24:0] br32_imm25 = {ir[10], ~(ir2[13] ^ ir[10]), ~(ir2[11] ^ ir[10]),
+                              ir[9:0], ir2[10:0], 1'b0};
+    wire [31:0] br32_imm   = {{7{br32_imm25[24]}}, br32_imm25};
 
     // ---- decoded ALU / operand control (combinational, from ir) ----
     reg  [2:0]  cls;              // instruction class
@@ -177,7 +202,8 @@ module arm_core (
     reg         d_ls_sp;          // SP-relative (base forced to R13)
     reg         d_ls_regoff;      // register offset (op2 = rb_data = Rm)
     // ---- branch control ----
-    reg  [2:0]  d_br_kind;        // 0 none,1 B/B<cond>,2 CBZ,3 CBNZ,4 BX,5 BLX
+    reg  [2:0]  d_br_kind;        // 0 none,1 B/B<cond>,2 CBZ,3 CBNZ,4 BX,5 BLX,
+                                  // 6 BL .W (32-bit, links LR)
     reg  [31:0] d_br_target;      // computed branch target
     reg         d_br_taken;       // branch condition holds
     // ---- block transfer control ----
@@ -297,7 +323,7 @@ module arm_core (
                                 // [4]=current polarity, [3:0]=mask/size
     reg  [2:0]  halt_cause_r;
     reg  [31:0] epc_r;          // address of the instruction in flight (debug)
-    reg  [3:0]  state;
+    reg  [4:0]  state;
     // =========================================================================
     // ITSTATE / condition evaluation (§A7.3, DDI0403E.e)
     //
@@ -1078,10 +1104,34 @@ module arm_core (
             end
         end
         // ====================================================================
-        // 11101..11111 — 32-bit (.W) encodings: later phase
+        // 11101..11111 — 32-bit (.W) encodings (DDI0403E.e §A5.3)
+        //
+        // Phase 5 step 1 decodes only the unconditional B/BL .W of the
+        // "Branches and miscellaneous control" group (op1 = 10, i.e.
+        // ir[15:11]==11110, branch sub-class flagged by ir2[15]). Every other
+        // 32-bit encoding stays UNDEFINED until a later phase (modified
+        // immediate, plain binary immediate, LDR literal, LDM/STM, ...).
         // ====================================================================
         default: begin
-            cls = CLS_UNDEF;
+            if (ir[15:11] == 5'b11110 && ir2[15] == 1'b1) begin
+                // B .W: ir2[14]==0.  BL .W: ir2[14]==1.  (MSR/MRS/hints/UDF
+                // share this group but are not decoded yet and are absent from
+                // phase-5 tests.)  B/BL .W is UNPREDICTABLE inside a non-last
+                // IT slot -> UNDEF.
+                if (in_it && !last_in_it) begin
+                    cls = CLS_UNDEF;
+                end else if (ir2[14] == 1'b0) begin
+                    d_br_kind   = 3'd1;              // B .W
+                    d_br_target = pc_op + br32_imm;
+                    d_br_taken  = 1'b1;
+                end else begin
+                    d_br_kind   = 3'd6;              // BL .W (links LR)
+                    d_br_target = pc_op + br32_imm;
+                    d_br_taken  = 1'b1;
+                end
+            end else begin
+                cls = CLS_UNDEF;
+            end
         end
         endcase
     end
@@ -1109,6 +1159,7 @@ module arm_core (
             halt_cause_r <= HALT_NONE;
             epc_r        <= 32'd0;
             ir_r         <= 16'd0;
+            ir2_r        <= 16'd0;
             bt_addr      <= 32'd0;
             bt_i         <= 5'd0;
             bt_cur_reg   <= 4'd0;
@@ -1178,10 +1229,32 @@ module arm_core (
                         // Halfword lane select: the ROM returns the whole
                         // word containing m_addr; a halfword at an address
                         // with bit[1]==1 lives in the upper half.
-                        ir_r    <= m_addr[1] ? m_rdata[31:16]
-                                             : m_rdata[15:0];
+                        ir_r    <= fetch_hw;
                         regs[15] <= regs[15] + 32'd2;  // epc+2 during execute
-                        state   <= S_DEC;
+                        // 32-bit instruction: fetch the second halfword next
+                        // (at epc+2). regs[15] is NOT advanced again, so the
+                        // execute-time PC view stays epc+2 (PC-read = epc+4).
+                        state   <= fetch_is32 ? S_FETCH2 : S_DEC;
+                    end
+                end
+            end
+            // ---- 32-bit instruction: second halfword fetch ----
+            S_FETCH2: begin
+                m_req  <= 1'b1;
+                m_addr <= regs[15];               // epc+2 = second halfword
+                m_we   <= 1'b0;
+                m_strb <= 4'b0000;
+                state  <= S_FETCH2_W;
+            end
+            S_FETCH2_W: begin
+                m_req <= 1'b0;
+                if (m_rvalid) begin
+                    if (m_error) begin
+                        halt_cause_r <= HALT_BUSERR;
+                        state <= S_HALT;
+                    end else begin
+                        ir2_r <= fetch_hw;
+                        state <= S_DEC;           // regs[15] unchanged (epc+2)
                     end
                 end
             end
@@ -1250,7 +1323,7 @@ module arm_core (
                                     nxt = S_HALT;
                                 end
                             end
-                            default: begin
+                            3'd5: begin
                                 // BLX: LR = (epc+2)|1, then BXWritePC
                                 regs[14] <= regs[15] | 32'd1;
                                 if (d_br_target[0])
@@ -1259,6 +1332,17 @@ module arm_core (
                                     halt_cause_r <= HALT_PCFAULT;
                                     nxt = S_HALT;
                                 end
+                            end
+                            3'd6: begin
+                                // BL .W (32-bit): LR = (branch base)|1 with
+                                // branch base = epc+4 = regs[15]+2 (regs[15]
+                                // holds epc+2 during execute), then branch.
+                                regs[14] <= (regs[15] + 32'd2) | 32'd1;
+                                regs[15] <= d_br_target;
+                            end
+                            default: begin
+                                // Unreachable for allocated d_br_kind values.
+                                regs[15] <= d_br_target;
                             end
                             endcase
                         end
@@ -1418,6 +1502,6 @@ module arm_core (
     assign halt_cause = halt_cause_r;
     assign dbg_pc     = epc_r;
     assign dbg_ir     = ir_r;
-    assign dbg_state  = state;
+    assign dbg_state  = state[3:0];   // transient S_FETCH2/W alias; debug only
 
 endmodule
