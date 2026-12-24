@@ -24,12 +24,23 @@ Key architectural facts extracted from the spec and used by this design are summ
                         │                arm_soc (top)              │
                         │                                            │
   clock/reset ─────────►│  ┌───────────┐         ┌────────────────┐  │
-                        │  │ arm_core  │◄───────►│  bus decoder   │  │
-                        │  │ (ARMv7-M  │  instr/ │  (arm_bus)     │  │
-                        │  │  CPU)     │  data   └──┬──┬──┬──┬──┬─┘  │
-                        │  └───────────┘         ROM  SRAM UART SysTick/NVIC/SCS
+                        │  │ arm_core  │◄───────►│  arm_bus       │  │
+                        │  │ (ARMv7-M  │ instr/  │  address decode│  │
+                        │  │  CPU)     │ data    └──┬──┬──┬──┬──┬─┘  │
+                        │  └───────────┘         ROM  SRAM UART SCS* │
                         └────────────────────────────────────────────┘
+                                             * SCS/NVIC/SysTick: phase 6
 ```
+
+Implemented memory system (phase 2):
+
+* `arm_rom` — 256K flash model at `0x00000000`, `$readmemh`-initialized,
+  single-cycle synchronous reads, writes rejected with an error response.
+* `arm_sram` — 64K SRAM at `0x20000000` with AHB-style byte strobes.
+* `arm_uart` — debug UART at `0x40000000` (write emits a character observed
+  by the testbench; used by software tests for traceable output).
+* `arm_bus` — region decoder per §B3.1 with a built-in error responder for
+  unmapped accesses (which the core later escalates to a BusFault, §B1.5.10).
 
 * **Memory map** (spec §B3.1, Table B3-1):
   * `0x0000_0000` Code region — flash/ROM with the vector table at `0x0000_0000`
@@ -100,7 +111,7 @@ log artifacts are uploaded when a test fails.
 |---|---|---|---|
 | 0 | Project scaffolding, regression harness, CI | — | ✅ done |
 | 1 | Barrel shifter + ALU datapath primitives | A2.2, A7.4 | ✅ done |
-| 2 | SoC bus, ROM/SRAM/UART memory system | B3.1 | planned |
+| 2 | SoC bus, ROM/SRAM/UART memory system | B3.1 | ✅ done |
 | 3 | CPU core: fetch/decode/execute, 16-bit Thumb subset | A4, A5.2 | planned |
 | 4 | Full 16-bit Thumb instruction set | A5.2, A7 | planned |
 | 5 | 32-bit Thumb-2 instruction set | A5.3, A7 | planned |

@@ -1,0 +1,312 @@
+// =============================================================================
+// tb_bus.v — self-checking testbench for arm_bus + arm_rom + arm_sram + arm_uart
+//
+// Acts as the bus master: drives requests on negedge, samples responses on
+// the following negedge (slaves register on the posedge in between, so a
+// response is always exactly one clock after the request).
+//
+// Checks:
+//   1. ROM reads return the $readmemh image (tb/data/rom_init.hex).
+//   2. ROM writes and out-of-range accesses return errors.
+//   3. SRAM word/halfword/byte writes with strobes, read-back.
+//   4. SRAM boundary and out-of-range behaviour.
+//   5. UART character emission via tx_valid/tx_data and register reads.
+//   6. Unmapped regions (incl. the not-yet-implemented SCS window) error.
+//   7. rvalid is asserted for exactly one cycle per request.
+// =============================================================================
+`timescale 1ns / 1ps
+`default_nettype none
+
+module tb_bus;
+
+    reg clk = 1'b0;
+    always #5 clk = ~clk;
+
+    // ---- master signals ----
+    reg         m_req;
+    reg  [31:0] m_addr;
+    reg         m_we;
+    reg  [31:0] m_wdata;
+    reg  [3:0]  m_strb;
+    wire [31:0] m_rdata;
+    wire        m_rvalid;
+    wire        m_error;
+
+    // ---- slave signals ----
+    wire        rom_req, sram_req, uart_req;
+    wire [31:0] rom_addr, sram_addr, uart_addr;
+    wire        rom_we, sram_we, uart_we;
+    wire [31:0] rom_wdata, sram_wdata, uart_wdata;
+    wire [3:0]  rom_strb, sram_strb, uart_strb;
+    wire [31:0] rom_rdata, sram_rdata, uart_rdata;
+    wire        rom_rvalid, sram_rvalid, uart_rvalid;
+    wire        rom_error, sram_error, uart_error;
+    wire        uart_tx_valid;
+    wire [7:0]  uart_tx_data;
+
+    arm_bus u_bus (
+        .clk        (clk),
+        .m_req      (m_req),
+        .m_addr     (m_addr),
+        .m_we       (m_we),
+        .m_wdata    (m_wdata),
+        .m_strb     (m_strb),
+        .m_rdata    (m_rdata),
+        .m_rvalid   (m_rvalid),
+        .m_error    (m_error),
+        .rom_req    (rom_req),
+        .rom_addr   (rom_addr),
+        .rom_we     (rom_we),
+        .rom_wdata  (rom_wdata),
+        .rom_strb   (rom_strb),
+        .rom_rdata  (rom_rdata),
+        .rom_rvalid (rom_rvalid),
+        .rom_error  (rom_error),
+        .sram_req   (sram_req),
+        .sram_addr  (sram_addr),
+        .sram_we    (sram_we),
+        .sram_wdata (sram_wdata),
+        .sram_strb  (sram_strb),
+        .sram_rdata (sram_rdata),
+        .sram_rvalid (sram_rvalid),
+        .sram_error (sram_error),
+        .uart_req   (uart_req),
+        .uart_addr  (uart_addr),
+        .uart_we    (uart_we),
+        .uart_wdata (uart_wdata),
+        .uart_strb  (uart_strb),
+        .uart_rdata (uart_rdata),
+        .uart_rvalid (uart_rvalid),
+        .uart_error (uart_error)
+    );
+
+    arm_rom #(
+        .BYTES     (262144),
+        .INIT_FILE ("tb/data/rom_init.hex")
+    ) u_rom (
+        .clk    (clk),
+        .req    (rom_req),
+        .addr   (rom_addr),
+        .we     (rom_we),
+        .wdata  (rom_wdata),
+        .strb   (rom_strb),
+        .rdata  (rom_rdata),
+        .rvalid (rom_rvalid),
+        .error  (rom_error)
+    );
+
+    arm_sram #(
+        .BYTES (65536)
+    ) u_sram (
+        .clk    (clk),
+        .req    (sram_req),
+        .addr   (sram_addr),
+        .we     (sram_we),
+        .wdata  (sram_wdata),
+        .strb   (sram_strb),
+        .rdata  (sram_rdata),
+        .rvalid (sram_rvalid),
+        .error  (sram_error)
+    );
+
+    arm_uart u_uart (
+        .clk      (clk),
+        .req      (uart_req),
+        .addr     (uart_addr),
+        .we       (uart_we),
+        .wdata    (uart_wdata),
+        .strb     (uart_strb),
+        .rdata    (uart_rdata),
+        .rvalid   (uart_rvalid),
+        .error    (uart_error),
+        .tx_valid (uart_tx_valid),
+        .tx_data  (uart_tx_data)
+    );
+
+    // ---- bookkeeping ----
+    integer errors = 0;
+    integer checks = 0;
+    reg     done   = 1'b0;
+
+    task fail(input [8*40-1:0] msg);
+        begin
+            errors = errors + 1;
+            $display("BUS TB FAIL: %0s", msg);
+        end
+    endtask
+
+    // ---- master tasks (drive on negedge, sample on the next negedge) ----
+    task bus_read(input [31:0] addr, output [31:0] data, output err);
+        begin
+            @(negedge clk);
+            m_req  = 1'b1;
+            m_addr = addr;
+            m_we   = 1'b0;
+            m_strb = 4'b0000;
+            @(negedge clk);
+            if (m_rvalid !== 1'b1)
+                fail("rvalid not asserted for read");
+            data = m_rdata;
+            err  = m_error;
+            m_req = 1'b0;
+        end
+    endtask
+
+    task bus_write(input [31:0] addr, input [31:0] data,
+                   input [3:0] strb, output err);
+        begin
+            @(negedge clk);
+            m_req   = 1'b1;
+            m_addr  = addr;
+            m_we    = 1'b1;
+            m_wdata = data;
+            m_strb  = strb;
+            @(negedge clk);
+            if (m_rvalid !== 1'b1)
+                fail("rvalid not asserted for write");
+            err = m_error;
+            m_req = 1'b0;
+        end
+    endtask
+
+    task check_read(input [31:0] addr, input [31:0] exp_data,
+                    input exp_err, input [8*40-1:0] msg);
+        reg [31:0] data;
+        reg        err;
+        begin
+            bus_read(addr, data, err);
+            checks = checks + 1;
+            if (err !== exp_err)
+                fail({msg, ": error flag mismatch"});
+            if (exp_err !== 1'b1 && data !== exp_data) begin
+                errors = errors + 1;
+                $display("BUS TB FAIL: %0s: read %h at %h, expected %h",
+                         msg, data, addr, exp_data);
+            end
+        end
+    endtask
+
+    task check_write(input [31:0] addr, input [31:0] data,
+                     input [3:0] strb, input exp_err,
+                     input [8*40-1:0] msg);
+        reg err;
+        begin
+            bus_write(addr, data, strb, err);
+            checks = checks + 1;
+            if (err !== exp_err) begin
+                errors = errors + 1;
+                $display("BUS TB FAIL: %0s: error=%b expected %b", msg, err, exp_err);
+            end
+        end
+    endtask
+
+    // ---- main ----
+    initial begin : watchdog
+        #100000;
+        if (!done) begin
+            $display("TEST FAILED (timeout)");
+            $finish;
+        end
+    end
+
+    initial begin : main
+        m_req   = 1'b0;
+        m_addr  = 32'd0;
+        m_we    = 1'b0;
+        m_wdata = 32'd0;
+        m_strb  = 4'b0000;
+
+        // wait a few cycles with the bus idle
+        repeat (4) @(negedge clk);
+
+        // --- 1. ROM reads (vector-table-like image) ---
+        check_read(32'h00000000, 32'h20001000, 1'b0, "rom word0 (initial SP)");
+        check_read(32'h00000004, 32'h00000151, 1'b0, "rom word1 (reset vector)");
+        check_read(32'h00000008, 32'hDEADBEEF, 1'b0, "rom word2");
+        check_read(32'h0000000C, 32'h12345678, 1'b0, "rom word3");
+
+        // --- 2. ROM writes and out-of-range ---
+        check_write(32'h00000000, 32'hA5A5A5A5, 4'hF, 1'b1, "rom write rejected");
+        check_read (32'h00040000, 32'h00000000, 1'b1, "rom oob (256K boundary)");
+        check_read (32'h1FFFFFFC, 32'h00000000, 1'b1, "rom oob (code region top)");
+        // rom content must be unchanged after the rejected write
+        check_read (32'h00000000, 32'h20001000, 1'b0, "rom unchanged after write attempt");
+
+        // --- 3. SRAM word write/read ---
+        check_write(32'h20000000, 32'hDEADBEEF, 4'hF, 1'b0, "sram word write");
+        check_read (32'h20000000, 32'hDEADBEEF, 1'b0, "sram word readback");
+
+        // --- 4. SRAM byte/halfword strobes ---
+        // Word 0xAABBCCDD at 0x20000004: lanes are b0=0xDD b1=0xCC b2=0xBB b3=0xAA.
+        check_write(32'h20000004, 32'hAABBCCDD, 4'hF, 1'b0, "sram preset word");
+        // byte lane 1 <- 0xAB (addr 0x20000005, strb=0010; lane-aligned data
+        // in wdata[15:8], AHB-style) => 0xAABBABDD
+        check_write(32'h20000005, 32'h0000AB00, 4'b0010, 1'b0, "sram byte write lane1");
+        check_read (32'h20000004, 32'hAABBABDD, 1'b0, "sram byte write effect");
+        // lower halfword of the word at 0x20000008 (lanes 0/1, strb=0011)
+        check_write(32'h20000008, 32'h00000000, 4'hF, 1'b0, "sram preset2");
+        check_write(32'h20000008, 32'h0000ABCD, 4'b0011, 1'b0, "sram halfword write low");
+        check_read (32'h20000008, 32'h0000ABCD, 1'b0, "sram halfword effect");
+        // upper halfword (lanes 2/3, strb=1100, data in wdata[31:16])
+        check_write(32'h2000000A, 32'h12340000, 4'b1100, 1'b0, "sram halfword write high");
+        check_read (32'h20000008, 32'h1234ABCD, 1'b0, "sram halfword high effect");
+
+        // --- 5. SRAM boundary + oob ---
+        check_write(32'h2000FFFC, 32'h5A5AA5A5, 4'hF, 1'b0, "sram top word write");
+        check_read (32'h2000FFFC, 32'h5A5AA5A5, 1'b0, "sram top word readback");
+        check_read (32'h20010000, 32'h00000000, 1'b1, "sram oob above 64K");
+        check_read (32'h3FFFFFFC, 32'h00000000, 1'b1, "sram region oob");
+
+        // --- 6. UART ---
+        // write 'H'
+        @(negedge clk);
+        m_req = 1'b1; m_addr = 32'h40000000; m_we = 1'b1;
+        m_wdata = 32'h48; m_strb = 4'b0001;
+        @(negedge clk);
+        checks = checks + 1;
+        if (m_rvalid !== 1'b1 || m_error !== 1'b0)
+            fail("uart write rvalid/error");
+        if (uart_tx_valid !== 1'b1 || uart_tx_data !== 8'h48) begin
+            errors = errors + 1;
+            $display("BUS TB FAIL: uart tx: valid=%b data=%h (expected 48)",
+                     uart_tx_valid, uart_tx_data);
+        end
+        m_req = 1'b0;
+        // write 'i', '!'
+        check_write(32'h40000000, 32'h69, 4'b0001, 1'b0, "uart write 'i'");
+        check_write(32'h40000000, 32'h21, 4'b0001, 1'b0, "uart write '!'");
+        // status/data reads
+        check_read(32'h40000000, 32'd1, 1'b0, "uart data reg read (ready)");
+        check_read(32'h40000004, 32'd1, 1'b0, "uart status reg read");
+        // peripheral region beyond the uart device -> error
+        check_read(32'h40000100, 32'h00000000, 1'b1, "peripheral unmapped");
+        check_read(32'h40000008, 32'h00000000, 1'b1, "uart device oob");
+
+        // --- 7. unmapped system / device regions (SCS arrives in a later phase) ---
+        check_read(32'h60000000, 32'h00000000, 1'b1, "RAM region unmapped");
+        check_read(32'hC0000000, 32'h00000000, 1'b1, "device region unmapped");
+        check_read(32'hE000E000, 32'h00000000, 1'b1, "SCS window (not yet implemented)");
+
+        // --- 8. rvalid single-cycle timing ---
+        @(negedge clk);
+        m_req = 1'b1; m_addr = 32'h20000000; m_we = 1'b0; m_strb = 4'b0000;
+        @(negedge clk);
+        checks = checks + 1;
+        if (m_rvalid !== 1'b1) fail("timing: rvalid high in response cycle");
+        m_req = 1'b0;
+        @(negedge clk);
+        checks = checks + 1;
+        if (m_rvalid !== 1'b0) fail("timing: rvalid not deasserted after 1 cycle");
+
+        $display("tb_bus: %0d checks, %0d errors", checks, errors);
+        if (errors == 0)
+            $display("TEST PASSED");
+        else
+            $display("TEST FAILED (%0d errors)", errors);
+        done = 1'b1;
+        $finish;
+    end
+
+endmodule
+
+`default_nettype wire

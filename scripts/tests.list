@@ -13,3 +13,4 @@
 # Testbenches must print "TEST PASSED" / "TEST FAILED" as their final line.
 
 U|alu|tb/tb_arm_alu.v|rtl/arm_alu.v rtl/arm_shifter.v
+U|bus|tb/tb_bus.v|rtl/arm_bus.v rtl/arm_rom.v rtl/arm_sram.v rtl/arm_uart.v
