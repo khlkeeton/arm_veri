@@ -90,9 +90,14 @@ run_sw_test() {
 
     local vvp="$BUILD_DIR/${name}.vvp"
     local rc=0
-    # Compile the SoC testbench together with all RTL.
+    # Compile the SoC testbench together with all RTL (recursive; future
+    # phases add subdirectories such as rtl/scs/). find avoids the literal
+    # -glob problem when no subdir matches.
+    local rtl_srcs
+    rtl_srcs="$(find "$ROOT/rtl" -name '*.v' | sort)"
+    # shellcheck disable=SC2086
     if ! iverilog -g2012 -Wall -s tb_soc -o "$vvp" \
-            "$tb" "$ROOT"/rtl/*.v "$ROOT"/rtl/*/*.v >"$log" 2>&1; then
+            "$tb" $rtl_srcs >"$log" 2>&1; then
         echo "    compile FAILED (see $log)"
         tail -n 15 "$log"
         FAIL=$((FAIL + 1)); FAILED+=("$name")

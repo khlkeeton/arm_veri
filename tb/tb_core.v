@@ -1,0 +1,548 @@
+// =============================================================================
+// tb_core.v — self-checking unit testbench for arm_core (Phase 3)
+//
+// White-box unit test: the core is wired to the real bus/ROM/SRAM/UART RTL
+// through arm_bus.
+//
+//   Scenario  1: loads tb/data/core_unit.hex (built from tb/data/core_unit.s
+//                with arm-none-eabi-as/ld/objcopy — see that file's header)
+//                and checks the full datapath program end-to-end: ALU/flags,
+//                conditional flow, shifts, extend/reverse, loads/stores,
+//                SP-relative, PUSH/POP, STM/LDM writeback, IT block, MUL,
+//                CBZ/CBNZ, BX/BLX round trips, SVC halt, plus register/flag
+//                and SRAM checkpoint inspection.
+//   Scenarios 2..10: tiny poked images covering every halt cause (SVC, BKPT,
+//                UDF, UNDEF, PCFAULT, BUSERR) and the Phase-3 decoder rules
+//                (hint space executes as NOP, IT-in-IT, B<cond> inside IT,
+//                MOVS-in-IT).
+//
+// The m_req bus-master protocol (single-cycle request pulses, no rvalid
+// without a request) is monitored continuously.
+//
+// Final line is "TEST PASSED" / "TEST FAILED (%0d errors)".
+// =============================================================================
+`timescale 1ns / 1ps
+`default_nettype none
+
+module tb_core;
+
+    // ---- clock / reset ----
+    reg clk   = 1'b0;
+    reg rst_n = 1'b0;
+    always #5 clk = ~clk;
+
+    // ---- core <-> bus ----
+    wire        m_req, m_we;
+    wire [31:0] m_addr, m_wdata;
+    wire [3:0]  m_strb;
+    wire [31:0] m_rdata;
+    wire        m_rvalid, m_error;
+
+    wire        halted;
+    wire [2:0]  halt_cause;
+    wire [31:0] dbg_pc;
+    wire [15:0] dbg_ir;
+    wire [3:0]  dbg_state;
+
+    arm_core u_core (
+        .clk        (clk),
+        .rst_n      (rst_n),
+        .m_req      (m_req),
+        .m_addr     (m_addr),
+        .m_we       (m_we),
+        .m_wdata    (m_wdata),
+        .m_strb     (m_strb),
+        .m_rdata    (m_rdata),
+        .m_rvalid   (m_rvalid),
+        .m_error    (m_error),
+        .halted     (halted),
+        .halt_cause (halt_cause),
+        .dbg_pc     (dbg_pc),
+        .dbg_ir     (dbg_ir),
+        .dbg_state  (dbg_state)
+    );
+
+    // ---- bus <-> devices ----
+    wire        rom_req,  sram_req,  uart_req;
+    wire [31:0] rom_addr, sram_addr, uart_addr;
+    wire        rom_we,   sram_we,   uart_we;
+    wire [31:0] rom_wdata, sram_wdata, uart_wdata;
+    wire [3:0]  rom_strb, sram_strb, uart_strb;
+    wire [31:0] rom_rdata, sram_rdata, uart_rdata;
+    wire        rom_rvalid, sram_rvalid, uart_rvalid;
+    wire        rom_error,  sram_error,  uart_error;
+    wire        uart_tx_valid;
+    wire [7:0]  uart_tx_data;
+
+    arm_bus u_bus (
+        .clk         (clk),
+        .m_req       (m_req),
+        .m_addr      (m_addr),
+        .m_we        (m_we),
+        .m_wdata     (m_wdata),
+        .m_strb      (m_strb),
+        .m_rdata     (m_rdata),
+        .m_rvalid    (m_rvalid),
+        .m_error     (m_error),
+        .rom_req     (rom_req),
+        .rom_addr    (rom_addr),
+        .rom_we      (rom_we),
+        .rom_wdata   (rom_wdata),
+        .rom_strb    (rom_strb),
+        .rom_rdata   (rom_rdata),
+        .rom_rvalid  (rom_rvalid),
+        .rom_error   (rom_error),
+        .sram_req    (sram_req),
+        .sram_addr   (sram_addr),
+        .sram_we     (sram_we),
+        .sram_wdata  (sram_wdata),
+        .sram_strb   (sram_strb),
+        .sram_rdata  (sram_rdata),
+        .sram_rvalid (sram_rvalid),
+        .sram_error  (sram_error),
+        .uart_req    (uart_req),
+        .uart_addr   (uart_addr),
+        .uart_we     (uart_we),
+        .uart_wdata  (uart_wdata),
+        .uart_strb   (uart_strb),
+        .uart_rdata  (uart_rdata),
+        .uart_rvalid (uart_rvalid),
+        .uart_error  (uart_error)
+    );
+
+    // ROM: 4K code window; the unit-test image is preloaded from hex.
+    arm_rom #(
+        .BYTES     (4096),
+        .INIT_FILE ("tb/data/core_unit.hex")
+    ) u_rom (
+        .clk (clk), .req (rom_req), .addr (rom_addr), .we (rom_we),
+        .wdata (rom_wdata), .strb (rom_strb),
+        .rdata (rom_rdata), .rvalid (rom_rvalid), .error (rom_error)
+    );
+
+    // SRAM: 8K so the program's initial MSP (0x20001000) and its
+    // [sp, #imm] accesses stay in range.
+    arm_sram #(
+        .BYTES (8192),
+        .BASE  (32'h2000_0000)
+    ) u_sram (
+        .clk (clk), .req (sram_req), .addr (sram_addr), .we (sram_we),
+        .wdata (sram_wdata), .strb (sram_strb),
+        .rdata (sram_rdata), .rvalid (sram_rvalid), .error (sram_error)
+    );
+
+    arm_uart u_uart (
+        .clk (clk), .req (uart_req), .addr (uart_addr), .we (uart_we),
+        .wdata (uart_wdata), .strb (uart_strb),
+        .rdata (uart_rdata), .rvalid (uart_rvalid), .error (uart_error),
+        .tx_valid (uart_tx_valid), .tx_data (uart_tx_data)
+    );
+
+    wire _unused = &{1'b0, uart_tx_valid, uart_tx_data, dbg_state,
+                     rom_we, sram_we, uart_we, rom_strb, sram_strb,
+                     uart_strb, rom_wdata, sram_wdata, uart_wdata};
+
+    // ---- halt cause encodings (mirror arm_core localparams) ----
+    localparam [2:0] HALT_NONE   = 3'b000,
+                     HALT_SVC    = 3'b001,
+                     HALT_BKPT   = 3'b010,
+                     HALT_UDF    = 3'b011,
+                     HALT_PCFULT = 3'b100,
+                     HALT_UNDEF  = 3'b101,
+                     HALT_BUSERR = 3'b110;
+
+    // ---- bookkeeping ----
+    integer errors = 0;
+    integer checks = 0;
+
+    // SRAM geometry of this testbench
+    localparam integer SRAM_WORDS = 2048;   // 8K / 4
+
+    task automatic fail(input [8*72-1:0] msg);
+        begin
+            errors = errors + 1;
+            $display("tb_core: FAIL: %0s", msg);
+        end
+    endtask
+
+    task automatic check(input cond, input [8*72-1:0] msg);
+        begin
+            checks = checks + 1;
+            if (!cond) fail(msg);
+        end
+    endtask
+
+    // Compare a core register against the expected value.
+    reg [31:0] got32;
+    task automatic chk_reg(input integer idx, input [31:0] exp,
+                           input [8*24-1:0] tag);
+        begin
+            checks = checks + 1;
+            got32 = u_core.regs[idx];
+            if (got32 !== exp) begin
+                errors = errors + 1;
+                $display("tb_core: FAIL: %0s r%0d = %08x, expected %08x",
+                         tag, idx, got32, exp);
+            end
+        end
+    endtask
+
+    // Compare an SRAM word against the expected value.
+    task automatic chk_word(input integer idx, input [31:0] exp,
+                            input [8*24-1:0] tag);
+        begin
+            checks = checks + 1;
+            got32 = u_sram.mem[idx];
+            if (got32 !== exp) begin
+                errors = errors + 1;
+                $display("tb_core: FAIL: %0s sram[%0d] = %08x, expected %08x",
+                         tag, idx, got32, exp);
+            end
+        end
+    endtask
+
+    // ---- bus-master protocol monitor ----
+    // m_req must be a single-cycle pulse per access, and m_rvalid must only
+    // appear in the cycle following a request.
+    reg req_d1;
+    initial req_d1 = 1'b0;
+    always @(posedge clk) begin
+        if (rst_n) begin
+            if (req_d1 && m_req) begin
+                errors = errors + 1;
+                $display("tb_core: FAIL: m_req held high >1 cycle at %08x",
+                         m_addr);
+            end
+            if (m_rvalid && !req_d1) begin
+                errors = errors + 1;
+                $display("tb_core: FAIL: m_rvalid without request at %0t",
+                         $time);
+            end
+        end
+        req_d1 <= m_req;
+    end
+
+    // ---- image / run helpers ----
+
+    // Write one halfword at a byte address (ROM is word-addressed; a
+    // halfword at addr%4==2 lives in the upper half of its word).
+    task automatic poke_hw(input [31:0] hw_addr, input [15:0] data);
+        begin
+            if (hw_addr[1])
+                u_rom.mem[hw_addr[31:2]] =
+                    {data, u_rom.mem[hw_addr[31:2]][15:0]};
+            else
+                u_rom.mem[hw_addr[31:2]] =
+                    {u_rom.mem[hw_addr[31:2]][31:16], data};
+        end
+    endtask
+
+    task automatic clear_rom_head;   // first 256 bytes (vectors + code)
+        integer i;
+        begin
+            for (i = 0; i < 64; i = i + 1)
+                u_rom.mem[i] = 32'd0;
+        end
+    endtask
+
+    task automatic clear_sram;
+        integer i;
+        begin
+            for (i = 0; i < SRAM_WORDS; i = i + 1)
+                u_sram.mem[i] = 32'd0;
+        end
+    endtask
+
+    task automatic do_reset;
+        begin
+            rst_n = 1'b0;
+            repeat (3) @(negedge clk);
+            @(negedge clk);
+            rst_n = 1'b1;
+        end
+    endtask
+
+    // Run until the core halts or the cycle cap is hit. Returns 1 if the
+    // core halted, 0 on timeout (a wrong-path `b .` in the images turns any
+    // flow error into a timeout).
+    integer cyc;
+    task automatic run_to_halt(input integer max_cyc, output reg ok);
+        begin
+            ok = 1'b0;
+            cyc = 0;
+            while (!halted && cyc < max_cyc) begin
+                @(negedge clk);
+                cyc = cyc + 1;
+            end
+            ok = halted;
+        end
+    endtask
+
+    // ------------------------------------------------------------------
+    // Main
+    // ------------------------------------------------------------------
+    initial begin : main
+        reg ok;
+        integer i;
+
+        // Zero the ROM words beyond the loaded image ($readmemh leaves
+        // them x) so a stray fetch can never see x. readmemh only touches
+        // words 0..55, so there is no race with the ROM's initial block.
+        for (i = 56; i < 1024; i = i + 1)
+            u_rom.mem[i] = 32'd0;
+        clear_sram;
+
+        // ==================================================================
+        // Scenario 1: full datapath program (tb/data/core_unit.hex).
+        // Expected: HALT_SVC with the core halted at 0xC0 (the svc), and
+        // the register / flag / SRAM state derived instruction-by-
+        // instruction in core_unit.s.
+        // ==================================================================
+        $display("tb_core: scenario 1: datapath program -> SVC");
+        do_reset;
+        run_to_halt(5000, ok);
+        check(ok, "s1: core did not halt within cycle cap");
+        if (ok) begin
+            check(halt_cause === HALT_SVC, "s1: halt cause != SVC");
+            check(dbg_pc === 32'h0000_00C0, "s1: halt pc != 0xC0");
+            check(u_core.itstate === 8'd0, "s1: ITSTATE not cleared");
+            check(u_core.n_flag === 1'b0, "s1: N flag");
+            check(u_core.z_flag === 1'b1, "s1: Z flag");
+            check(u_core.c_flag === 1'b1, "s1: C flag");
+            check(u_core.v_flag === 1'b0, "s1: V flag");
+
+            // final register state (see core_unit.s survivor notes)
+            chk_reg( 0, 32'h0000_0000, "s1");  // movs r0,#0 before svc
+            chk_reg( 1, 32'h0000_0056, "s1");  // 0x55 + addeq 1
+            chk_reg( 2, 32'h0000_00CD, "s1");  // BX-return body
+            chk_reg( 3, 32'h0000_002A, "s1");  // muls 6*7
+            chk_reg( 4, 32'h0000_00EF, "s1");  // BLX target body
+            chk_reg( 5, 32'h0000_0099, "s1");  // BLX return point
+            chk_reg( 6, 32'h0000_00EE, "s1");  // conditional-flow survivor
+            chk_reg( 7, 32'h2000_0010, "s1");  // base after two writebacks
+            chk_reg( 8, 32'h0000_0000, "s1");
+            chk_reg( 9, 32'h0000_0000, "s1");
+            chk_reg(10, 32'h0000_0000, "s1");
+            chk_reg(11, 32'h0000_0000, "s1");
+            chk_reg(12, 32'h0000_0000, "s1");
+            chk_reg(13, 32'h2000_1000, "s1");  // MSP, untouched by pop
+            chk_reg(14, 32'h0000_00BB, "s1");  // BLX lr = (blx+2)|1
+            chk_reg(15, 32'h0000_00C2, "s1");  // epc+2 of the svc
+
+            // SRAM checkpoints written by the program
+            chk_word(  0, 32'h0000_0022, "s1");  // stmia wback
+            chk_word(  1, 32'h0000_0033, "s1");
+            chk_word(  2, 32'h0000_0000, "s1");  // ldmia sources
+            chk_word(  3, 32'h0000_0000, "s1");
+            chk_word(  4, 32'h0000_0022, "s1");  // IT: subne did not run
+            chk_word( 15, 32'h0080_0080, "s1");  // ldr word (strh+strb)
+            chk_word( 16, 32'hFFFF_FF80, "s1");  // ldrsb
+            chk_word( 17, 32'h0000_0080, "s1");  // ldrb
+            chk_word( 18, 32'h0000_0080, "s1");  // ldrh
+            chk_word( 19, 32'h0000_1234, "s1");  // ldr/str word round trip
+            chk_word( 20, 32'h0000_0080, "s1");  // uxtb
+            chk_word( 21, 32'hFFFF_FF80, "s1");  // sxtb
+            chk_word( 22, 32'h0000_8000, "s1");  // uxth
+            chk_word( 23, 32'hFFFF_8000, "s1");  // sxth
+            chk_word( 24, 32'h0000_7856, "s1");  // revsh
+            chk_word( 25, 32'h3412_7856, "s1");  // rev16
+            chk_word( 26, 32'h7856_3412, "s1");  // rev
+            chk_word( 27, 32'h0000_0010, "s1");  // lsls #4
+            chk_word( 28, 32'hFFFF_FFF8, "s1");  // asrs #4
+            chk_word( 29, 32'h0FFF_FFF8, "s1");  // lsrs #4
+            chk_word(1022, 32'h0080_0080, "s1"); // push {r4,r5} slot 0 (r4=word1)
+            chk_word(1023, 32'h0000_0055, "s1"); // push {r4,r5} slot 1
+            chk_word(1024, 32'h0000_0055, "s1"); // [sp, #0]
+            chk_word(1025, 32'h0000_0055, "s1"); // [sp, #4]
+
+            // untouched words stay zero
+            chk_word(  5, 32'h0000_0000, "s1");
+            chk_word( 14, 32'h0000_0000, "s1");
+            chk_word( 30, 32'h0000_0000, "s1");
+            chk_word(1021, 32'h0000_0000, "s1");
+            chk_word(1026, 32'h0000_0000, "s1");
+        end
+
+        // ==============================================================
+        // Scenarios 2..12: halt causes and Phase-3 decoder rules.
+        // ==============================================================
+        run_small_scenarios;
+
+        $display("tb_core: %0d checks, %0d errors", checks, errors);
+        if (errors == 0)
+            $display("TEST PASSED");
+        else
+            $display("TEST FAILED (%0d errors)", errors);
+        $finish;
+    end
+
+    // Global watchdog: if anything above ever wedges, fail loudly.
+    initial begin
+        #5_000_000;
+        $display("tb_core: FAIL: global timeout");
+        $display("TEST FAILED (global timeout)");
+        $finish;
+    end
+
+    // ------------------------------------------------------------------
+    // Small poked-image scenarios: halt causes and Phase-3 decoder rules.
+    //
+    // Each image: vectors at 0x00/0x04 (initial MSP 0x20001000, reset
+    // vector 0x09 -> code at 0x08), then up to five halfwords of code.
+    // Every non-reserved encoding below was verified against
+    // arm-none-eabi-as (docs/ENCODINGS.md); reserved encodings are UNDEF
+    // by definition (Table A5-1).
+    // ------------------------------------------------------------------
+    task automatic run_hw_image(input [8*32-1:0] name,
+                                input [15:0] h0, input [15:0] h1,
+                                input [15:0] h2, input [15:0] h3,
+                                input [15:0] h4,
+                                input integer nhw,
+                                input [2:0]  exp_cause);
+        reg ok;
+        begin
+            clear_rom_head;
+            u_rom.mem[0] = 32'h2000_1000;   // initial MSP
+            u_rom.mem[1] = 32'h0000_0009;   // reset vector -> 0x08 | 1
+            poke_hw(32'h08, h0);
+            if (nhw > 1) poke_hw(32'h0A, h1);
+            if (nhw > 2) poke_hw(32'h0C, h2);
+            if (nhw > 3) poke_hw(32'h0E, h3);
+            if (nhw > 4) poke_hw(32'h10, h4);
+            do_reset;
+            run_to_halt(300, ok);
+            checks = checks + 1;
+            if (!ok) begin
+                errors = errors + 1;
+                $display("tb_core: FAIL: %0s: no halt within cycle cap",
+                         name);
+            end else if (halt_cause !== exp_cause) begin
+                errors = errors + 1;
+                $display("tb_core: FAIL: %0s: halt_cause=%b expected %b (ir=%04x pc=%08x)",
+                         name, halt_cause, exp_cause, dbg_ir, dbg_pc);
+            end
+        end
+    endtask
+
+    task automatic run_small_scenarios;
+        reg ok;
+        begin
+            // Scenario 1 left data in SRAM; the pop-PC fault image relies
+            // on a zeroed word just above the initial SP.
+            clear_sram;
+
+            // s2: BKPT -> halt
+            run_hw_image("s2  bkpt",
+                         16'hBE00, 16'h0000, 16'h0000, 16'h0000, 16'h0000,
+                         1, HALT_BKPT);
+            // s3: UDF -> halt
+            run_hw_image("s3  udf",
+                         16'hDE00, 16'h0000, 16'h0000, 16'h0000, 16'h0000,
+                         1, HALT_UDF);
+            // s4: SVC -> halt
+            run_hw_image("s4  svc",
+                         16'hDF00, 16'h0000, 16'h0000, 16'h0000, 16'h0000,
+                         1, HALT_SVC);
+            // s5: reserved encodings 0xB6xx / 0xB8xx -> UNDEF
+            run_hw_image("s5a undef 0xB600",
+                         16'hB600, 16'h0000, 16'h0000, 16'h0000, 16'h0000,
+                         1, HALT_UNDEF);
+            run_hw_image("s5b undef 0xB800",
+                         16'hB800, 16'h0000, 16'h0000, 16'h0000, 16'h0000,
+                         1, HALT_UNDEF);
+            // s6: MOVS (register) T2 (0000000000 form) inside an IT block
+            //     -> UNDEF. (movs r0,#0 sets Z=1 so the THEN slot executes;
+            //     0x0001 = movs r1, r0.)
+            run_hw_image("s6  movs-reg-in-it",
+                         16'h2000, 16'hBF08, 16'h0001,
+                         16'h0000, 16'h0000, 3, HALT_UNDEF);
+            // s7: BX to an even address -> PCFAULT (BXWritePC)
+            run_hw_image("s7  bx pc fault",
+                         16'h2000, 16'h4700,
+                         16'h0000, 16'h0000, 16'h0000, 2, HALT_PCFULT);
+            // s8: POP with PC loaded from a zeroed stack word -> PCFAULT
+            //     (movs r0,#2; push {r0}; pop {r0,pc} -> pc = 0)
+            run_hw_image("s8  pop pc fault",
+                         16'h2002, 16'hB401, 16'hBD01,
+                         16'h0000, 16'h0000, 3, HALT_PCFULT);
+            // s9: read of unmapped 0x80000000 -> BUSERR
+            //     (movs r0,#1; lsls r0,#31; ldr r1,[r0])
+            run_hw_image("s9  bus error",
+                         16'h2001, 16'h07C0, 16'h6801,
+                         16'h0000, 16'h0000, 3, HALT_BUSERR);
+            // s10: IT inside an active IT block -> UNDEF
+            run_hw_image("s10 it-in-it",
+                         16'h2000, 16'hBF08, 16'hBF08,
+                         16'h0000, 16'h0000, 3, HALT_UNDEF);
+            // s11: B<cond> inside an IT slot -> UNDEF
+            //      (movs r0,#1; cmp r0,#1 -> Z=1; ite eq; beq +0 in THEN)
+            run_hw_image("s11 beq-in-it",
+                         16'h2001, 16'h2801, 16'hBF0C, 16'hD000,
+                         16'h0000, 4, HALT_UNDEF);
+            // s12: hint space executes as NOPs (Table A5-7: opB==0000),
+            //      then movs r0,#1 and SVC prove flow continued.
+            run_hw_image("s12 hints are nops",
+                         16'hBF50, 16'hBF00, 16'hBF30, 16'h2001, 16'hDF00,
+                         5, HALT_SVC);
+            checks = checks + 1;
+            if (u_core.regs[0] !== 32'h0000_0001) begin
+                errors = errors + 1;
+                $display("tb_core: FAIL: s12: r0 = %08x, expected 1",
+                         u_core.regs[0]);
+            end
+
+            // s13: byte-lane steering regression (§A3.3). The core must
+            // present halfword/byte store data on the wdata lanes selected
+            // by m_strb: strh at addr%4==2 drives wdata[31:16], strb at
+            // lane 3 drives wdata[31:24]. Image (code at 0x08, literal at
+            // 0x1C):
+            //   ldr r3,[pc,#16] -> r3=0x20001000; movs r1,#0x34
+            //   strh r1,[r3,#2]  -> word 1024 bytes 2,3 = 34 00
+            //   strb r1,[r3,#3]  -> word 1024 = 0x34340000
+            //   ldrh r4,[r3,#2]  -> r4 = 0x3434
+            //   ldrb r5,[r3,#3]  -> r5 = 0x34
+            //   strh r1,[r3,#6]  -> word 1025 bytes 6,7 = 34 00
+            //   strb r1,[r3,#7]  -> word 1025 = 0x34340000
+            //   ldrh r6,[r3,#6]  -> r6 = 0x3434
+            //   svc #0
+            clear_sram;
+            clear_rom_head;
+            u_rom.mem[0] = 32'h2000_1000;
+            u_rom.mem[1] = 32'h0000_0009;
+            poke_hw(32'h08, 16'h4B04);   // ldr  r3, [pc, #16]
+            poke_hw(32'h0A, 16'h2134);   // movs r1, #0x34
+            poke_hw(32'h0C, 16'h8059);   // strh r1, [r3, #2]
+            poke_hw(32'h0E, 16'h70D9);   // strb r1, [r3, #3]
+            poke_hw(32'h10, 16'h885C);   // ldrh r4, [r3, #2]
+            poke_hw(32'h12, 16'h78DD);   // ldrb r5, [r3, #3]
+            poke_hw(32'h14, 16'h80D9);   // strh r1, [r3, #6]
+            poke_hw(32'h16, 16'h71D9);   // strb r1, [r3, #7]
+            poke_hw(32'h18, 16'h88DE);   // ldrh r6, [r3, #6]
+            poke_hw(32'h1A, 16'hDF00);   // svc  #0
+            u_rom.mem[7] = 32'h2000_1000; // literal at 0x1C
+            do_reset;
+            run_to_halt(300, ok);
+            checks = checks + 1;
+            if (!ok) begin
+                errors = errors + 1;
+                $display("tb_core: FAIL: s13: no halt within cycle cap");
+            end else begin
+                if (halt_cause !== HALT_SVC) begin
+                    errors = errors + 1;
+                    $display("tb_core: FAIL: s13: halt_cause=%b expected %b",
+                             halt_cause, HALT_SVC);
+                end
+                chk_word(1024, 32'h3434_0000, "s13");
+                chk_word(1025, 32'h3434_0000, "s13");
+                chk_reg(1, 32'h0000_0034, "s13");
+                chk_reg(3, 32'h2000_1000, "s13");
+                chk_reg(4, 32'h0000_3434, "s13");
+                chk_reg(5, 32'h0000_0034, "s13");
+                chk_reg(6, 32'h0000_3434, "s13");
+            end
+        end
+    endtask
+
+endmodule
+
+`default_nettype wire

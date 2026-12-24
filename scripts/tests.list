@@ -14,3 +14,8 @@
 
 U|alu|tb/tb_arm_alu.v|rtl/arm_alu.v rtl/arm_shifter.v
 U|bus|tb/tb_bus.v|rtl/arm_bus.v rtl/arm_rom.v rtl/arm_sram.v rtl/arm_uart.v
+U|core|tb/tb_core.v|rtl/arm_alu.v rtl/arm_shifter.v rtl/arm_core.v rtl/arm_bus.v rtl/arm_rom.v rtl/arm_sram.v rtl/arm_uart.v
+S|smoke|sw/tests/smoke.s|
+S|alu_flags|sw/tests/alu_flags.s|
+S|mem_ops|sw/tests/mem_ops.s|
+S|ctrl_flow|sw/tests/ctrl_flow.s|

@@ -95,6 +95,13 @@ The regression runner (`scripts/run_tests.sh`) executes every test declared in
 `scripts/tests.list`, prints a per-test PASS/FAIL summary and exits non-zero if any
 test fails — the same script is used locally and in CI.
 
+Software (`S|`) tests are pure 16-bit Thumb programs assembled with the Arm
+toolchain and loaded into the SoC ROM by `tb/tb_soc.v`. Each test signals its
+result by printing four bytes — `PASS` or `FAIL` — to the debug UART at
+`0x4000_0000`; the harness ends the simulation on the fourth byte. An early
+core halt (any cause), a missing marker, or the cycle cap (4 000 000 cycles)
+counts as a failure.
+
 ## Continuous integration
 
 `.github/workflows/regression.yml` runs the full regression suite on every push and
@@ -120,7 +127,7 @@ log artifacts are uploaded when a test fails.
 | 0 | Project scaffolding, regression harness, CI | — | ✅ done |
 | 1 | Barrel shifter + ALU datapath primitives | A2.2, A7.4 | ✅ done |
 | 2 | SoC bus, ROM/SRAM/UART memory system | B3.1 | ✅ done |
-| 3 | CPU core: fetch/decode/execute, 16-bit Thumb subset | A4, A5.2 | planned |
+| 3 | CPU core: fetch/decode/execute, 16-bit Thumb subset | A4, A5.2 | ✅ done |
 | 4 | Full 16-bit Thumb instruction set | A5.2, A7 | planned |
 | 5 | 32-bit Thumb-2 instruction set | A5.3, A7 | planned |
 | 6 | System level: SCS registers, SysTick, NVIC | B3.2–B3.4 | planned |

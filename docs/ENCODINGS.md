@@ -24,6 +24,19 @@ executed. Verified against the assembler:
 
 So: branches use base `epc+4`; PC-relative loads use base `Align(epc+4,4)`.
 
+## Bus lane conventions (SoC integration)
+
+The SoC bus is word-wide with byte lanes (see `rtl/arm_bus.v` §A3.3). Two rules
+keep halfword/byte accesses correct — both were regressions found by the S-tests:
+
+1. **Fetch:** the ROM/SRAM always return the *whole word* containing `m_addr`.
+   A halfword fetch at an odd halfword address (`m_addr[1] == 1`) must be taken
+   from **`m_rdata[31:16]`**, not `[15:0]` (core state `S_FETCH_W`).
+2. **Store:** `m_wdata` must be presented on the lanes selected by `m_strb` —
+   a byte store to lane L drives `m_wdata[8*L +: 8]`, and a halfword store at
+   `m_addr[1] == 1` drives `m_wdata[31:16]`. The core steers the register data
+   accordingly in `S_STR_REQ`.
+
 ## Group 00xx — shift / add / sub / mov / cmp  (Table A5-2)
 
 `bits[15:14]=00`, `opcode=bits[13:9]`. Field notes: `imm5=[10:6]`, `Rm=[5:3]`,
@@ -32,7 +45,7 @@ So: branches use base `epc+4`; PC-relative loads use base `Align(epc+4,4)`.
 | opcode (bits[13:9]) | Instruction      | Encoding                          | Operation |
 |---------------------|------------------|-----------------------------------|-----------|
 | `00000`             | LSL (imm)        | `00000 imm5 Rm Rd`                | Rd = Rm << imm5 |
-| `00000`+`[8:6]=000` | MOV (reg) T1     | `0000000000 0 dma` (5-bit)        | Rd = Rm (sets flags) |
+| `00000`+`imm5=00000`| MOV (reg) T2     | `0000000000 Rm[5:3] Rd[2:0]`      | Rd = Rm (MOVS: N/Z only) |
 | `00001`             | LSR (imm)        | `00001 imm5 Rm Rd`                | Rd = LSR(Rm, imm5) |
 | `00010`             | ASR (imm)        | `00010 imm5 Rm Rd`                | Rd = ASR(Rm, imm5) |
 | `0001100`           | ADD (reg) T1     | `0001100 Rm Rn Rd` ([8:6]=Rm)     | Rd = Rn + Rm |
@@ -46,6 +59,14 @@ So: branches use base `epc+4`; PC-relative loads use base `Align(epc+4,4)`.
 
 All "outside IT block" forms set flags (`setflags = !InITBlock()`); inside an IT
 block they do not (except CMP/CMN/TST which always set flags).
+
+**Register-field widths (decoder trap):** every form in this table has **3-bit**
+`Rd`/`Rn`/`Rm` fields — they address r0–r7 only and can *never* encode PC or SP.
+In particular MOV (reg) T2 (`0000000000` form, inside the LSL-imm space) is
+UNPREDICTABLE inside an IT block (the core turns this into a UNDEF halt), and
+`movs r7, #imm`-style instructions must *not* be treated as PC writes. Only the
+high-register group below (0x44xx/0x46xx) has a 4-bit destination `d =
+{bit7, Rd[2:0]}`, and only MOV (reg) T1 there permits `d == 15` (PC).
 
 ## Group 010000 — data processing (register)  (Table A5-3)
 
@@ -82,13 +103,19 @@ non-obvious register-field positions):
   d = n = {DN, Rdn}, m = Rm. (no flags) — `add r8,r9` = `0x44c8`.
 - `bits[9:8]=01`, `bit7=0` → **CMP (reg) T2**: `01000101 N Rm[6:3] Rn[2:0]`,
   n = {N, Rn}, m = Rm. (flags)
-- `bits[9:8]=10` → **MOV (reg) T2**: `01000110 D Rm[6:3] Rd[2:0]`,
-  d = {D, Rd}, m = Rm. (no flags) — `mov r0,r1`=`0x4608`, `mov r8,r9`=`0x46c8`.
+- `bits[9:8]=10` → **MOV (reg) T1**: `01000110 D Rm[6:3] Rd[2:0]`,
+  d = {D, Rd}, m = Rm. (no flags) — `mov r0,r1`=`0x4608`, `mov r8,r9`=`0x46c8`,
+  `mov pc,r0`=`0x4687`. This is the *only* MOV encoding that permits a PC
+  destination (spec: "If <Rd> is the PC, then only encoding T1 is permitted");
+  `d == 15` triggers ALUWritePC, and is UNDEF in a non-last IT slot.
 - `bits[9:7]=110` → **BX**: `01000111 0 Rm[6:3] 000`, m = Rm. — `bx r0`=`0x4700`,
   `bx r7`=`0x4738`, `bx lr`=`0x4770`. Equivalent: `0x4700 | (Rm<<3)`.
 - `bits[9:7]=111` → **BLX (reg)**: `01000111 1 Rm[6:3] 000`. — `blx r0`=`0x4780`,
-  `blx lr`=`0x47f0`. Equivalent: `0x4780 | (Rm<<3)`. BLX sets
-  `LR = (epc+4)<31:1> : '1'` then branches to Rm.
+  `blx lr`=`0x47f0`. Equivalent: `0x4780 | (Rm<<3)`. Per the spec Operation:
+  `next_instr_addr = PC - 2` with the Thumb PC-read convention `PC = epc+4`, so
+  BLX sets `LR = (epc+2)<31:1> : '1'` (= `(epc+2)|1`, the address of the
+  instruction *after* the BLX with the Thumb bit set), then BXWritePC(Rm).
+  Rm==15 or a non-last IT slot is UNPREDICTABLE (core: UNDEF).
 - `bits[9:6]=0100`, `0110`, `0111` → UNPREDICTABLE / reserved.
 
 **Gotcha:** for BX/BLX the Rm field is **4 bits at [6:3]** (not 3) — that is how
@@ -145,11 +172,12 @@ Immediate-form bytes confirmed by the probe: `str r2,[r3]`=`0x601a`,
 
 | Instruction | Encoding | Notes |
 |-------------|----------|-------|
-| B (uncond) T1 | `11100 imm11[10:0]` | target=(epc+4)+SignExtend(imm11:'0',32) |
-| B (cond) T1   | `1101 cond[11:8] imm8[7:0]` | target=(epc+4)+SignExtend(imm8:'0',32) (9-bit signed) |
-| CBZ  | `1011 0 0 i[9] 1 imm5[7:3] Rn[2:0]` | target=(epc+4)+ZeroExtend(i:imm5:'0') |
+| B (uncond) T2 | `11100 imm11[10:0]` | target=(epc+4)+SignExtend(imm11:'0',32). Inside an IT block only permitted as the last instruction; gated by IT[7:4] (CurrentCond()). gas emits this as `b.n` for short local branches. |
+| B (cond) T1   | `1101 cond[11:8] imm8[7:0]` | target=(epc+4)+SignExtend(imm8:'0',32) (9-bit signed). Uses its *own* cond field (CurrentCond()); UNDEF inside any IT slot. |
+| CBZ  | `1011 0 0 i[9] 1 imm5[7:3] Rn[2:0]` | target=(epc+4)+ZeroExtend(i:imm5:'0'); forward reach ≤ +126 bytes |
 | CBNZ | `1011 1 0 i 1 imm5 Rn` | same, branch iff Rn!=0 |
 | BX / BLX | see Group 010001 | |
+| B / B<cond> .W (T3/T4) | 32-bit | deferred — core UNDEFs ir[15:11] ≥ 11101 |
 
 cond codes (Table A7-1): `0000` EQ, `0001` NE, `0010` CS/HS, `0011` CC/LO,
 `0100` MI, `0101` PL, `0110` VS, `0111` VC, `1000` HI, `1001` LS, `1010` GE,
@@ -160,10 +188,11 @@ cond codes (Table A7-1): `0000` EQ, `0001` NE, `0010` CS/HS, `0011` CC/LO,
 | Instruction | Encoding | Notes |
 |-------------|----------|-------|
 | IT | `10111111 firstcond[7:4] mask[3:0]` | mask!=0, firstcond!=1111. ITSTATE=firstcond:mask |
+| Hints (NOP/WFI/WFE/SEV/YIELD/…) | `10111111 xxxx xxxx` (0xBF00-0xBFFF) | **the whole hint space executes as NOP** in this core — including unallocated encodings (no exception model / no wakeup sources yet) |
 | NOP | `1011111100000000` (0xBF00) | hint |
-| SVC | `11011111 imm8[7:0]` | Supervisor Call |
-| BKPT | `10111110 imm8[7:0]` | Breakpoint |
-| UDF | `11011110 imm8[7:0]` | Permanently UNDEFINED |
+| SVC | `11011111 imm8[7:0]` | Supervisor Call (phase 3: halts with HALT_SVC) |
+| BKPT | `10111110 imm8[7:0]` | Breakpoint (phase 3: halts with HALT_BKPT) |
+| UDF | `11011110 imm8[7:0]` | Permanently UNDEFINED (halts with HALT_UDF) |
 
 **ITSTATE** (§A7.3.3): `IT<7:0> = firstcond:mask`. ITAdvance() after each normal
 instruction in the block: `if IT<2:0>=='000' then IT<7:0<=0 else IT<4:0> <=
@@ -189,6 +218,8 @@ LSL(IT<4:0>,1)`. The condition of the instruction at block position p uses
 
 ## Deferred (later phases)
 
-- 32-bit (`.W`) encodings (T2/T3/T4 forms) — require a second fetch half.
+- 32-bit (`.W`) encodings — per-instruction T2/T3/T4 forms; the decoder
+  currently UNDEFs any halfword with ir[15:11] ≥ 11101. Software tests stay
+  pure 16-bit (enforced by `scripts/check_sw.sh`-style scans in the runner).
 - ADR (PC-relative, `Align(PC,4)` base) — rare; software uses LDR literal.
-- Coprocessor / barrier hints other than NOP.
+- Exception model (SVC/BKPT become real exceptions), NVIC, MPU.

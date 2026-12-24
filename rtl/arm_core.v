@@ -1,0 +1,1398 @@
+// =============================================================================
+// arm_core.v
+//
+// Multi-cycle ARMv7-M (Cortex-M0-style) CPU core — Phase 3: the 16-bit Thumb
+// instruction subset.
+//
+// Ground truth: docs/ENCODINGS.md (every encoding cross-checked against
+// DDI0403E.e §A5.2/§A7.7 and arm-none-eabi-as 13.2.Rel1), plus the spec
+// pseudocode for ConditionPassed()/CurrentCond()/ITAdvance() (§A7.3) and the
+// per-instruction Operation blocks (§A7.7).
+//
+// Implemented:
+//   * Data processing: MOV/CMP/ADD/SUB (imm & reg), AND/EOR/ORR/BIC/MVN/TST,
+//     shifts (LSL/LSR/ASR imm & reg, ROR reg), ADC/SBC/RSB#0/CMN/MUL,
+//     SXTB/SXTH/UXTB/UXTH, REV/REV16/REVSH.
+//   * Loads/stores: LDR/STR/LDRH/STRH/LDRB/STRB/LDRSB/LDRSH — immediate,
+//     SP-relative, register-offset and PC-relative (literal) forms.
+//   * Stack/multiple: PUSH, POP, STM, LDM (T1 forms).
+//   * Branches: B, B<cond>, CBZ, CBNZ, BX, BLX (reg), MOV/ADD-to-PC.
+//   * IT blocks: full ITSTATE semantics; B<cond> uses its own condition field,
+//     every other instruction in a block uses IT[7:4] (CurrentCond(), §A7.3.1).
+//   * Reset: architectural vector fetch — SP from 0x00000000, PC from
+//     0x00000004 (bit[0] masked; vector entries carry the Thumb bit).
+//
+// PC convention during execute of the instruction at epc:
+//   * regs[15] holds epc+2 (incremented when the fetch completes).
+//   * Reading R15 as an operand sees regs[15]+2 == epc+4 (Thumb PC-read rule).
+//   * Branch base is epc+4; literal-load base is Align(epc+4, 4).
+//   * BLX sets LR = regs[15]<31:1>:'1' == (epc+2)|1 (the return address).
+//
+// PC-write semantics (§A7.7):
+//   * MOV/ADD with d==15 -> ALUWritePC: PC = result & ~1, no flags, no fault.
+//   * BX / BLX            -> BXWritePC:  target bit[0]==0 halts (HALT_PCFULT).
+//   * POP / LDM with PC   -> LoadWritePC: bit[0]==0 halts (HALT_PCFULT).
+//   * B / B<cond> / CBZ / CBNZ branch to the computed (even) target directly.
+//
+// Deliberate Phase-3 simplifications (documented deviations):
+//   * 32-bit (.W) encodings, ADR, MPU, NVIC and the exception model are later
+//     phases. SVC/BKPT/UDF and UNDEFINED/reserved encodings latch a halt cause
+//     and stop the core (observable via halted/halt_cause) instead of raising
+//     an exception. Bus errors halt with HALT_BUSERR (BusFault is phase 6/7).
+//   * APSR.Q (saturation) is tied 0; no instruction in this subset sets it.
+//   * STMEA-with-base-not-lowest-in-list stores the base register's OLD value
+//     (architecturally UNKNOWN; deterministic choice).
+//   * R0-R12 are cleared by reset (simulation convenience; real hardware leaves
+//     them UNKNOWN). R13/R15 come from the vector fetch.
+//   * An IT instruction inside an active IT block is treated as UNDEFINED.
+//   * Every 16-bit hint (allocated NOP-compatible hints and unallocated hint
+//     encodings, Table A5-7) executes as a NOP: this model has no event
+//     register, power management, or barrier side effects to model.
+//
+// Bus master protocol (matches arm_bus.v): m_req/m_addr/m_we/m_wdata/m_strb are
+// registered and held for one clock; the single-cycle slaves return
+// m_rvalid/m_rdata/m_error on the following clock.
+// =============================================================================
+`timescale 1ns / 1ps
+`default_nettype none
+
+module arm_core (
+    input  wire        clk,
+    input  wire        rst_n,
+
+    // ---- bus master port (arm_bus m_*) ----
+    output reg         m_req,
+    output reg  [31:0] m_addr,
+    output reg         m_we,
+    output reg  [31:0] m_wdata,
+    output reg  [3:0]  m_strb,
+    input  wire [31:0] m_rdata,
+    input  wire        m_rvalid,
+    input  wire        m_error,
+
+    // ---- core status ----
+    output wire        halted,
+    output wire [2:0]  halt_cause,   // HALT_* below
+
+    // ---- trace / debug ----
+    output wire [31:0] dbg_pc,       // address of the instruction in flight
+    output wire [15:0] dbg_ir,       // last fetched halfword
+    output wire [3:0]  dbg_state     // FSM state (debug)
+);
+
+    // ---- halt causes ----
+    localparam [2:0] HALT_NONE   = 3'b000,
+                     HALT_SVC    = 3'b001,
+                     HALT_BKPT   = 3'b010,
+                     HALT_UDF    = 3'b011,
+                     HALT_PCFULT = 3'b100,   // BX/POP/LDM PC target bit[0]==0
+                     HALT_UNDEF  = 3'b101,   // undefined / reserved encoding
+                     HALT_BUSERR = 3'b110;   // bus error response
+
+    // ---- FSM states ----
+    localparam [3:0] S_RST_SP   = 4'd0,
+                     S_RST_SP_W = 4'd1,
+                     S_RST_PC   = 4'd2,
+                     S_RST_PC_W = 4'd3,
+                     S_FETCH    = 4'd4,
+                     S_FETCH_W  = 4'd5,
+                     S_EXEC     = 4'd6,
+                     S_LDR_REQ  = 4'd7,
+                     S_LDR_W    = 4'd8,
+                     S_STR_REQ  = 4'd9,
+                     S_STR_W    = 4'd10,
+                     S_BT_REQ   = 4'd11,
+                     S_BT_W     = 4'd12,
+                     S_BT_WB    = 4'd13,
+                     S_HALT     = 4'd14,
+                     S_DEC      = 4'd15;
+
+    // ---- instruction classes (decode result) ----
+    localparam [2:0] CLS_ALU    = 3'd0,  // single-cycle ALU / branch / misc
+                     CLS_LDR    = 3'd1,  // load via bus
+                     CLS_STR    = 3'd2,  // store via bus
+                     CLS_BT     = 3'd3,  // block transfer (PUSH/POP/STM/LDM)
+                     CLS_HALT   = 3'd4,  // SVC / BKPT / UDF
+                     CLS_UNDEF  = 3'd5;  // undefined / reserved encoding
+
+    // ---- ALU op codes (match arm_alu.v localparams) ----
+    localparam [3:0] ALU_AND = 4'd0, ALU_EOR = 4'd1, ALU_SUB = 4'd2,
+                     ALU_RSB = 4'd3, ALU_ADD = 4'd4, ALU_ADC = 4'd5,
+                     ALU_SBC = 4'd6, ALU_ORR = 4'd7, ALU_BIC = 4'd8;
+
+    // =========================================================================
+    // Register file (R0-R15). R15 is the PC. A read of R15 as an operand sees
+    // regs[15]+2 (== epc+4). Single write port; three asynchronous read ports
+    // (register-offset stores need base, offset and data simultaneously).
+    // =========================================================================
+    reg  [31:0] regs [0:15];
+    reg  [3:0]  rd_a, rd_b, rd_c;        // read addresses (driven by decoder)
+    wire [31:0] ra_data = (rd_a == 4'd15) ? (regs[15] + 32'd2) : regs[rd_a];
+    wire [31:0] rb_data = (rd_b == 4'd15) ? (regs[15] + 32'd2) : regs[rd_b];
+    wire [31:0] rc_data = (rd_c == 4'd15) ? (regs[15] + 32'd2) : regs[rd_c];
+
+    // PC views during execute (regs[15] == epc+2).
+    wire [31:0] pc_plus4 = regs[15] + 32'd2;             // epc+4
+    wire [31:0] pc_op    = pc_plus4;                     // branch base
+    wire [31:0] pc_aln   = {pc_plus4[31:2], 2'b00};      // Align(epc+4, 4)
+
+    // =========================================================================
+    // Flags (APSR N/Z/C/V). Q is tied 0.
+    // =========================================================================
+    reg n_flag, z_flag, c_flag, v_flag;
+
+    // =========================================================================
+    // Instruction register (the fetched halfword) and decoded control.
+    // =========================================================================
+    reg  [15:0] ir_r;
+    wire [15:0] ir = ir_r;
+
+    // ---- decoded ALU / operand control (combinational, from ir) ----
+    reg  [2:0]  cls;              // instruction class
+    reg  [3:0]  d_rd;             // destination register index (writes)
+    reg         d_wr_en;          // 1: write d_rd (register-writing instrs)
+    reg  [1:0]  d_op1_sel;        // 0: ra_data  1: zero  2: ones
+    reg         d_op2_imm;        // 1: op2 = d_imm  0: op2 = rb_data
+    reg  [31:0] d_imm;            // immediate operand (zero/sign extended)
+    reg  [3:0]  d_rm;             // shift-amount / offset register (shift_reg)
+    reg  [3:0]  d_mul_a, d_mul_b; // multiplier operand register indices
+    reg  [3:0]  d_alu_op;
+    reg  [1:0]  d_stype;          // shifter type (00 LSL,01 LSR,10 ASR,11 ROR)
+    reg  [4:0]  d_simm;           // immediate shift amount
+    reg         d_use_reg;        // 1: shift amount from d_rm
+    reg         d_setflags;       // instruction updates flags at all
+    reg         d_wN, d_wZ, d_wC, d_wV;  // which flags to write
+    reg         d_pc_write;       // destination is PC (ALUWritePC). Only the
+                                  // 4-bit-dest forms (ADD/MOV reg T2/T1 at
+                                  // 0x44xx/0x46xx, d = {ir[7],ir[2:0]}) can
+                                  // encode d==15; every 3-bit Rd form
+                                  // addresses r0-r7 only, never PC.
+    reg  [1:0]  d_res_cls;        // writeback result source: 0 ALU, 1 MUL, 2 EXT
+    reg  [2:0]  d_ext_op;         // extend/reverse select (d_res_cls==2)
+    // ---- load/store control ----
+    reg  [1:0]  d_ls_size;        // 00 word, 01 half, 10 byte
+    reg         d_ls_sign;        // sign-extend on load
+    reg  [3:0]  d_ls_rt;          // load destination
+    reg         d_ls_literal;     // PC-relative literal load
+    reg         d_ls_sp;          // SP-relative (base forced to R13)
+    reg         d_ls_regoff;      // register offset (op2 = rb_data = Rm)
+    // ---- branch control ----
+    reg  [2:0]  d_br_kind;        // 0 none,1 B/B<cond>,2 CBZ,3 CBNZ,4 BX,5 BLX
+    reg  [31:0] d_br_target;      // computed branch target
+    reg         d_br_taken;       // branch condition holds
+    // ---- block transfer control ----
+    reg  [15:0] d_bt_list;        // register list (bit i = register i)
+    reg  [1:0]  d_bt_mode;        // 0 PUSH, 1 POP, 2 STM, 3 LDM
+    reg         d_bt_store;       // 1: store (PUSH/STM), 0: load (POP/LDM)
+    reg  [3:0]  d_bt_base;        // base register index (13 for PUSH/POP)
+    reg         d_bt_wb;          // write base back after transfers
+    // ---- misc instruction control ----
+    reg         d_it_en;          // IT instruction: load ITSTATE from ir[7:0]
+    reg         d_nop;            // NOP hint
+    // ---- halt control ----
+    reg  [2:0]  d_halt_cause;
+
+    // sign-extend helpers for immediates
+    wire [31:0] imm8_z  = {24'd0, ir[7:0]};
+    wire [31:0] imm8_s  = {{24{ir[7]}}, ir[7:0]};
+    wire [31:0] imm5_z  = {27'd0, ir[10:6]};
+
+    // =========================================================================
+    // ALU / shifter instantiation. operand2 is the shifted operand; operand1 is
+    // used unshifted. carry_in is APSR.C.
+    // =========================================================================
+    wire [31:0] alu_op1 = (d_op1_sel == 2'd1) ? 32'd0 :
+                          (d_op1_sel == 2'd2) ? 32'hFFFF_FFFF :
+                          ra_data;
+    wire [31:0] alu_op2 = d_op2_imm ? d_imm : rb_data;
+
+    wire [31:0] alu_result;
+    wire        alu_carry;
+    wire        alu_ovf;
+
+    arm_alu u_alu (
+        .operand1   (alu_op1),
+        .operand2   (alu_op2),
+        .shift_type (d_stype),
+        .shift_imm  (d_simm),
+        .shift_reg  (rm_data),
+        .use_reg    (d_use_reg),
+        .carry_in   (c_flag),
+        .alu_op     (d_alu_op),
+        .result     (alu_result),
+        .carry_out  (alu_carry),
+        .overflow   (alu_ovf)
+    );
+
+    // Shift-amount register view (R15 reads as epc+4, consistent with operands).
+    wire [31:0] rm_data = (d_rm == 4'd15) ? (regs[15] + 32'd2) : regs[d_rm];
+
+    // Multiplier: combinational 32x32 -> low 32 bits (Phase-3 choice).
+    wire [31:0] mul_a = regs[d_mul_a];
+    wire [31:0] mul_b = regs[d_mul_b];
+    wire [31:0] mul_result = mul_a * mul_b;
+
+    // Extend / byte-reverse results (operand = rb_data = Rm).
+    wire [31:0] ext_sxtb  = {{24{rb_data[7]}},  rb_data[7:0]};
+    wire [31:0] ext_sxth  = {{16{rb_data[15]}}, rb_data[15:0]};
+    wire [31:0] ext_uxtb  = {24'd0, rb_data[7:0]};
+    wire [31:0] ext_uxth  = {16'd0, rb_data[15:0]};
+    wire [31:0] ext_rev   = {rb_data[7:0],   rb_data[15:8],
+                             rb_data[23:16], rb_data[31:24]};
+    wire [31:0] ext_rev16 = {rb_data[23:16], rb_data[31:24],
+                             rb_data[7:0],   rb_data[15:8]};
+    wire [31:0] ext_revsh = {{16{rb_data[7]}}, rb_data[7:0], rb_data[15:8]};
+
+    wire [31:0] ext_result =
+        (d_ext_op == 3'd0) ? ext_sxtb  :
+        (d_ext_op == 3'd1) ? ext_sxth  :
+        (d_ext_op == 3'd2) ? ext_uxtb  :
+        (d_ext_op == 3'd3) ? ext_uxth  :
+        (d_ext_op == 3'd4) ? ext_rev   :
+        (d_ext_op == 3'd5) ? ext_rev16 :
+                             ext_revsh;
+
+    // Execute-cycle writeback result.
+    wire [31:0] exec_result = (d_res_cls == 2'd1) ? mul_result :
+                              (d_res_cls == 2'd2) ? ext_result :
+                              alu_result;
+
+    // Load/store address: base + offset (register offset uses rb_data = Rm).
+    wire [31:0] ls_base = d_ls_literal ? pc_aln   :
+                          d_ls_sp      ? regs[13] :
+                                         ra_data;
+    wire [31:0] ls_off  = d_ls_regoff ? rb_data : d_imm;
+    wire [31:0] ls_addr = ls_base + ls_off;
+
+    // Load data extraction (size/sign from the decoder; address is stable).
+    wire [15:0] ld_half = ls_addr[1] ? m_rdata[31:16] : m_rdata[15:0];
+    wire [7:0]  ld_byte = (ls_addr[1:0] == 2'd0) ? m_rdata[7:0]  :
+                          (ls_addr[1:0] == 2'd1) ? m_rdata[15:8] :
+                          (ls_addr[1:0] == 2'd2) ? m_rdata[23:16] :
+                                                   m_rdata[31:24];
+    wire [31:0] ld_ext  = (d_ls_size == 2'b00) ? m_rdata :
+                          (d_ls_size == 2'b01) ?
+                              (d_ls_sign ? {{16{ld_half[15]}}, ld_half}
+                                         : {16'd0, ld_half}) :
+                              (d_ls_sign ? {{24{ld_byte[7]}}, ld_byte}
+                                         : {24'd0, ld_byte});
+
+    // =========================================================================
+    // Block-transfer sequencer state.
+    // =========================================================================
+    reg  [31:0] bt_addr;        // address of the next/current transfer
+    reg  [4:0]  bt_i;           // register-index cursor (next search starts here)
+    reg  [3:0]  bt_cur_reg;     // register index of the in-flight transfer
+    reg  [4:0]  bt_count;       // number of registers in the list
+    reg  [31:0] bt_wb_val;      // base writeback value (computed at init)
+    integer     bi;             // scan loop variable
+    reg         found;          // S_BT_REQ: a list bit >= bt_i exists
+    reg  [4:0]  next_b;         // S_BT_REQ: that list bit's index
+
+    // =========================================================================
+    // Latched state.
+    // =========================================================================
+    reg  [7:0]  itstate;        // ITSTATE (§A7.3.3): [7:5]=cond_base,
+                                // [4]=current polarity, [3:0]=mask/size
+    reg  [2:0]  halt_cause_r;
+    reg  [31:0] epc_r;          // address of the instruction in flight (debug)
+    reg  [3:0]  state;
+    // =========================================================================
+    // ITSTATE / condition evaluation (§A7.3, DDI0403E.e)
+    //
+    //   CurrentCond(): B<cond> (1101 cond imm8, cond not 1110/1111) uses its own
+    //   4-bit field; every other instruction uses IT[7:4] inside an IT block,
+    //   else AL (1110).
+    //   ConditionPassed(): base condition from cond[3:1] (Table A7-1), inverted
+    //   by cond[0] unless cond == 1111.
+    //   InITBlock()  = IT[3:0] != 0000
+    //   LastInITBlock() = IT[3:0] == 1000
+    //   ITAdvance():  IT[2:0]==000 -> IT<=0, else IT[4:0] <= IT[4:0] << 1
+    // =========================================================================
+    wire in_it      = (itstate[3:0] != 4'd0);
+    wire last_in_it = (itstate[3:0] == 4'b1000);
+
+    // B<cond> T1 (1101 cond imm8, cond not 1110/1111) uses its own cond
+    // field per CurrentCond(); it is UNPREDICTABLE inside an IT block
+    // (turned into UNDEF by the decoder). Unconditional B T2 (11100 imm11)
+    // falls under "all other instructions": inside an IT block (only
+    // permitted as the last instruction) it is gated by ITSTATE.IT<7:4>.
+    wire is_b_cond  = (ir[15:12] == 4'b1101) &&
+                      (ir[11:8] != 4'b1111) && (ir[11:8] != 4'b1110);
+    wire [3:0] cond_cur = is_b_cond ? ir[11:8]     :
+                          in_it     ? itstate[7:4] :
+                                      4'b1110;
+
+    reg cond_base_pass;
+    always @* begin
+        case (cond_cur[3:1])
+            3'b000:  cond_base_pass = z_flag;                       // EQ / NE
+            3'b001:  cond_base_pass = c_flag;                       // CS / CC
+            3'b010:  cond_base_pass = n_flag;                       // MI / PL
+            3'b011:  cond_base_pass = v_flag;                       // VS / VC
+            3'b100:  cond_base_pass = c_flag & ~z_flag;             // HI / LS
+            3'b101:  cond_base_pass = (n_flag == v_flag);           // GE / LT
+            3'b110:  cond_base_pass = (n_flag == v_flag) & ~z_flag; // GT / LE
+            default: cond_base_pass = 1'b1;                         // AL
+        endcase
+    end
+    wire cond_pass = (cond_cur[0] && (cond_cur != 4'b1111)) ?
+                     ~cond_base_pass : cond_base_pass;
+
+    // Popcount (used for IT mask validation and block-transfer counts).
+    function [4:0] popcount5;
+        input [15:0] x;
+        integer i;
+        begin
+            popcount5 = 5'd0;
+            for (i = 0; i < 16; i = i + 1)
+                popcount5 = popcount5 + (x[i] ? 5'd1 : 5'd0);
+        end
+    endfunction
+
+    // =========================================================================
+    // Decoder (combinational, from ir).
+    //
+    // Top level: ir[15:11]. Verified encodings per docs/ENCODINGS.md.
+    // UNPREDICTABLE encodings the spec pins down are turned into UNDEFINED
+    // halts (deterministic choice, documented in the file header):
+    //   * MOVS (register) T2 (0000000000 form) inside an IT block
+    //   * MOV (register) T1 / LDR literal with Rt==PC inside a non-last IT slot
+    //   * CBZ / CBNZ inside an IT block
+    //   * IT inside an IT block
+    // =========================================================================
+    always @* begin
+        // ---- defaults: safe single-cycle no-op ----
+        cls          = CLS_ALU;
+        d_rd         = 4'd0;
+        d_wr_en      = 1'b0;
+        d_op1_sel    = 2'd0;
+        d_op2_imm    = 1'b0;
+        d_imm        = 32'd0;
+        d_rm         = 4'd0;
+        d_mul_a      = 4'd0;
+        d_mul_b      = 4'd0;
+        d_alu_op     = ALU_ADD;
+        d_stype      = 2'b00;
+        d_simm       = 5'd0;
+        d_use_reg    = 1'b0;
+        d_setflags   = 1'b0;
+        d_wN         = 1'b0;
+        d_wZ         = 1'b0;
+        d_wC         = 1'b0;
+        d_wV         = 1'b0;
+        d_pc_write   = 1'b0;
+        d_res_cls    = 2'd0;
+        d_ext_op     = 3'd0;
+        rd_a         = 4'd0;
+        rd_b         = 4'd0;
+        rd_c         = 4'd0;
+        d_ls_size    = 2'b00;
+        d_ls_sign    = 1'b0;
+        d_ls_rt      = 4'd0;
+        d_ls_literal = 1'b0;
+        d_ls_sp      = 1'b0;
+        d_ls_regoff  = 1'b0;
+        d_br_kind    = 3'd0;
+        d_br_target  = 32'd0;
+        d_br_taken   = 1'b0;
+        d_bt_list    = 16'd0;
+        d_bt_mode    = 2'd0;
+        d_bt_store   = 1'b0;
+        d_bt_base    = 4'd13;
+        d_bt_wb      = 1'b0;
+        d_it_en      = 1'b0;
+        d_nop        = 1'b0;
+        d_halt_cause = HALT_NONE;
+
+        case (ir[15:11])
+        // ====================================================================
+        // 000xx / 001xx — shifts and immediate data processing (Table A5-2)
+        // ====================================================================
+        5'b00000: begin
+            // LSL (imm); imm5==0 selects MOV (register) T2 (MOVS)
+            if (ir[10:6] == 5'd0) begin
+                rd_b      = ir[5:3];                 // Rm
+                d_op1_sel = 2'd1;                    // 0 + Rm
+                d_alu_op  = ALU_ADD;
+                d_rd      = {1'b0, ir[2:0]};
+                d_wr_en   = 1'b1;
+                if (in_it) begin
+                    cls = CLS_UNDEF;                 // MOVS T2 illegal in IT
+                end else begin
+                    d_setflags = 1'b1;               // N/Z only, C/V unchanged
+                    d_wN = 1'b1; d_wZ = 1'b1;
+                end
+            end else begin
+                rd_b       = ir[5:3];                // Rm
+                d_op1_sel  = 2'd1;                   // 0 | shifted
+                d_alu_op   = ALU_ORR;                // shifter carry -> C
+                d_stype    = 2'b00;
+                d_simm     = ir[10:6];
+                d_rd       = {1'b0, ir[2:0]};
+                d_wr_en    = 1'b1;
+                d_setflags = !in_it;
+                d_wN = 1'b1; d_wZ = 1'b1; d_wC = 1'b1;  // V unchanged
+            end
+        end
+        5'b00001: begin // LSR (imm)
+            rd_b       = ir[5:3];
+            d_op1_sel  = 2'd1;
+            d_alu_op   = ALU_ORR;
+            d_stype    = 2'b01;
+            d_simm     = ir[10:6];
+            d_rd       = {1'b0, ir[2:0]};
+            d_wr_en    = 1'b1;
+            d_setflags = !in_it;
+            d_wN = 1'b1; d_wZ = 1'b1; d_wC = 1'b1;
+        end
+        5'b00010: begin // ASR (imm)
+            rd_b       = ir[5:3];
+            d_op1_sel  = 2'd1;
+            d_alu_op   = ALU_ORR;
+            d_stype    = 2'b10;
+            d_simm     = ir[10:6];
+            d_rd       = {1'b0, ir[2:0]};
+            d_wr_en    = 1'b1;
+            d_setflags = !in_it;
+            d_wN = 1'b1; d_wZ = 1'b1; d_wC = 1'b1;
+        end
+        5'b00011: begin
+            case (ir[10:9])
+            2'b00: begin // ADD (reg) T1: Rd = Rn + Rm  (Rm=[8:6], Rn=[5:3])
+                rd_a     = ir[5:3];                 // Rn
+                rd_b     = ir[8:6];                 // Rm
+                d_alu_op = ALU_ADD;
+                d_rd     = {1'b0, ir[2:0]};
+                d_wr_en  = 1'b1;
+                d_setflags = !in_it;
+                d_wN = 1'b1; d_wZ = 1'b1; d_wC = 1'b1; d_wV = 1'b1;
+            end
+            2'b01: begin // SUB (reg) T1: Rd = Rn - Rm
+                rd_a     = ir[5:3];
+                rd_b     = ir[8:6];
+                d_alu_op = ALU_SUB;
+                d_rd     = {1'b0, ir[2:0]};
+                d_wr_en  = 1'b1;
+                d_setflags = !in_it;
+                d_wN = 1'b1; d_wZ = 1'b1; d_wC = 1'b1; d_wV = 1'b1;
+            end
+            2'b10: begin // ADD (imm3) T1: Rd = Rn + imm3
+                rd_a     = ir[5:3];
+                d_op2_imm = 1'b1;
+                d_imm     = {29'd0, ir[8:6]};
+                d_alu_op  = ALU_ADD;
+                d_rd      = {1'b0, ir[2:0]};
+                d_wr_en   = 1'b1;
+                d_setflags = !in_it;
+                d_wN = 1'b1; d_wZ = 1'b1; d_wC = 1'b1; d_wV = 1'b1;
+            end
+            default: begin // SUB (imm3) T1: Rd = Rn - imm3
+                rd_a     = ir[5:3];
+                d_op2_imm = 1'b1;
+                d_imm     = {29'd0, ir[8:6]};
+                d_alu_op  = ALU_SUB;
+                d_rd      = {1'b0, ir[2:0]};
+                d_wr_en   = 1'b1;
+                d_setflags = !in_it;
+                d_wN = 1'b1; d_wZ = 1'b1; d_wC = 1'b1; d_wV = 1'b1;
+            end
+            endcase
+        end
+        5'b00100: begin // MOV (imm) T1: Rd = ZeroExtend(imm8)
+            rd_b       = 4'd0;
+            d_op1_sel  = 2'd1;                      // 0 + imm
+            d_op2_imm  = 1'b1;
+            d_imm      = imm8_z;
+            d_alu_op   = ALU_ADD;
+            d_rd       = {1'b0, ir[10:8]};
+            d_wr_en    = 1'b1;
+            d_setflags = !in_it;
+            d_wN = 1'b1; d_wZ = 1'b1;               // C/V unchanged
+        end
+        5'b00101: begin // CMP (imm) T1: flags = Rn - imm8
+            rd_a      = {1'b0, ir[10:8]};
+            d_op2_imm = 1'b1;
+            d_imm     = imm8_z;
+            d_alu_op  = ALU_SUB;
+            d_setflags = 1'b1;                      // always
+            d_wN = 1'b1; d_wZ = 1'b1; d_wC = 1'b1; d_wV = 1'b1;
+        end
+        5'b00110: begin // ADD (imm8) T2: Rd = Rdn + imm8
+            rd_a      = {1'b0, ir[10:8]};
+            d_op2_imm = 1'b1;
+            d_imm     = imm8_z;
+            d_alu_op  = ALU_ADD;
+            d_rd      = {1'b0, ir[10:8]};
+            d_wr_en   = 1'b1;
+            d_setflags = !in_it;
+            d_wN = 1'b1; d_wZ = 1'b1; d_wC = 1'b1; d_wV = 1'b1;
+        end
+        5'b00111: begin // SUB (imm8) T2: Rd = Rdn - imm8
+            rd_a      = {1'b0, ir[10:8]};
+            d_op2_imm = 1'b1;
+            d_imm     = imm8_z;
+            d_alu_op  = ALU_SUB;
+            d_rd      = {1'b0, ir[10:8]};
+            d_wr_en   = 1'b1;
+            d_setflags = !in_it;
+            d_wN = 1'b1; d_wZ = 1'b1; d_wC = 1'b1; d_wV = 1'b1;
+        end        // ====================================================================
+        // 01000 — data-processing (register) groups (Tables A5-3 / A5-4)
+        // ====================================================================
+        5'b01000: begin
+            if (!ir[10]) begin
+                // ---- Group 010000: opcode = ir[9:6], Rm=[5:3], Rn/Rd=[2:0]
+                case (ir[9:6])
+                4'b0000: begin // AND (reg): Rd = Rn & Rm
+                    rd_a = ir[2:0]; rd_b = ir[5:3];
+                    d_alu_op = ALU_AND;
+                    d_rd = ir[2:0]; d_wr_en = 1'b1;
+                    d_setflags = !in_it;
+                    d_wN = 1'b1; d_wZ = 1'b1; d_wC = 1'b1;
+                end
+                4'b0001: begin // EOR (reg)
+                    rd_a = ir[2:0]; rd_b = ir[5:3];
+                    d_alu_op = ALU_EOR;
+                    d_rd = ir[2:0]; d_wr_en = 1'b1;
+                    d_setflags = !in_it;
+                    d_wN = 1'b1; d_wZ = 1'b1; d_wC = 1'b1;
+                end
+                4'b0010: begin // LSL (reg): Rd = Rn << Rm
+                    rd_b      = ir[2:0];            // value = Rn
+                    d_rm      = ir[5:3];            // amount = Rm
+                    d_op1_sel = 2'd1;               // 0 | shifted
+                    d_alu_op  = ALU_ORR;
+                    d_stype   = 2'b00;
+                    d_use_reg = 1'b1;
+                    d_rd      = ir[2:0];
+                    d_wr_en   = 1'b1;
+                    d_setflags = !in_it;
+                    d_wN = 1'b1; d_wZ = 1'b1; d_wC = 1'b1;
+                end
+                4'b0011: begin // LSR (reg)
+                    rd_b      = ir[2:0];
+                    d_rm      = ir[5:3];
+                    d_op1_sel = 2'd1;
+                    d_alu_op  = ALU_ORR;
+                    d_stype   = 2'b01;
+                    d_use_reg = 1'b1;
+                    d_rd      = ir[2:0];
+                    d_wr_en   = 1'b1;
+                    d_setflags = !in_it;
+                    d_wN = 1'b1; d_wZ = 1'b1; d_wC = 1'b1;
+                end
+                4'b0100: begin // ASR (reg)
+                    rd_b      = ir[2:0];
+                    d_rm      = ir[5:3];
+                    d_op1_sel = 2'd1;
+                    d_alu_op  = ALU_ORR;
+                    d_stype   = 2'b10;
+                    d_use_reg = 1'b1;
+                    d_rd      = ir[2:0];
+                    d_wr_en   = 1'b1;
+                    d_setflags = !in_it;
+                    d_wN = 1'b1; d_wZ = 1'b1; d_wC = 1'b1;
+                end
+                4'b0101: begin // ADC: Rd = Rn + Rm + C
+                    rd_a = ir[2:0]; rd_b = ir[5:3];
+                    d_alu_op = ALU_ADC;
+                    d_rd = ir[2:0]; d_wr_en = 1'b1;
+                    d_setflags = !in_it;
+                    d_wN = 1'b1; d_wZ = 1'b1; d_wC = 1'b1; d_wV = 1'b1;
+                end
+                4'b0110: begin // SBC: Rd = Rn - Rm - !C
+                    rd_a = ir[2:0]; rd_b = ir[5:3];
+                    d_alu_op = ALU_SBC;
+                    d_rd = ir[2:0]; d_wr_en = 1'b1;
+                    d_setflags = !in_it;
+                    d_wN = 1'b1; d_wZ = 1'b1; d_wC = 1'b1; d_wV = 1'b1;
+                end
+                4'b0111: begin // ROR (reg): Rd = ROR(Rn, Rm)
+                    rd_b      = ir[2:0];
+                    d_rm      = ir[5:3];
+                    d_op1_sel = 2'd1;
+                    d_alu_op  = ALU_ORR;
+                    d_stype   = 2'b11;
+                    d_use_reg = 1'b1;
+                    d_rd      = ir[2:0];
+                    d_wr_en   = 1'b1;
+                    d_setflags = !in_it;
+                    d_wN = 1'b1; d_wZ = 1'b1; d_wC = 1'b1;
+                end
+                4'b1000: begin // TST: flags = Rn & Rm (always sets)
+                    rd_a = ir[2:0]; rd_b = ir[5:3];
+                    d_alu_op = ALU_AND;
+                    d_setflags = 1'b1;
+                    d_wN = 1'b1; d_wZ = 1'b1; d_wC = 1'b1;
+                end
+                4'b1001: begin // RSB (imm #0): Rd = 0 - Rn  (Rn=[5:3], Rd=[2:0])
+                    rd_a      = ir[5:3];
+                    d_op2_imm = 1'b1;
+                    d_imm     = 32'd0;
+                    d_alu_op  = ALU_RSB;
+                    d_rd      = {1'b0, ir[2:0]};
+                    d_wr_en   = 1'b1;
+                    d_setflags = !in_it;
+                    d_wN = 1'b1; d_wZ = 1'b1; d_wC = 1'b1; d_wV = 1'b1;
+                end
+                4'b1010: begin // CMP (reg) T1: flags = Rn - Rm (always)
+                    rd_a = ir[2:0]; rd_b = ir[5:3];
+                    d_alu_op = ALU_SUB;
+                    d_setflags = 1'b1;
+                    d_wN = 1'b1; d_wZ = 1'b1; d_wC = 1'b1; d_wV = 1'b1;
+                end
+                4'b1011: begin // CMN: flags = Rn + Rm (always)
+                    rd_a = ir[2:0]; rd_b = ir[5:3];
+                    d_alu_op = ALU_ADD;
+                    d_setflags = 1'b1;
+                    d_wN = 1'b1; d_wZ = 1'b1; d_wC = 1'b1; d_wV = 1'b1;
+                end
+                4'b1100: begin // ORR (reg)
+                    rd_a = ir[2:0]; rd_b = ir[5:3];
+                    d_alu_op = ALU_ORR;
+                    d_rd = ir[2:0]; d_wr_en = 1'b1;
+                    d_setflags = !in_it;
+                    d_wN = 1'b1; d_wZ = 1'b1; d_wC = 1'b1;
+                end
+                4'b1101: begin // MUL: Rdm = Rdm * Rn  (Rn=[5:3], Rdm=[2:0])
+                    d_mul_a  = ir[5:3];
+                    d_mul_b  = ir[2:0];
+                    d_rd     = ir[2:0];
+                    d_wr_en  = 1'b1;
+                    d_res_cls = 2'd1;
+                    d_setflags = !in_it;
+                    d_wN = 1'b1; d_wZ = 1'b1;        // C/V unchanged
+                end
+                4'b1110: begin // BIC (reg): Rd = Rn & ~Rm
+                    rd_a = ir[2:0]; rd_b = ir[5:3];
+                    d_alu_op = ALU_BIC;
+                    d_rd = ir[2:0]; d_wr_en = 1'b1;
+                    d_setflags = !in_it;
+                    d_wN = 1'b1; d_wZ = 1'b1; d_wC = 1'b1;
+                end
+                default: begin // 4'b1111: MVN: Rd = ~Rm (Rm=[5:3], Rd=[2:0])
+                    d_op1_sel = 2'd2;               // ones
+                    rd_b      = ir[5:3];
+                    d_alu_op  = ALU_BIC;            // ones & ~Rm
+                    d_rd      = {1'b0, ir[2:0]};
+                    d_wr_en   = 1'b1;
+                    d_setflags = !in_it;
+                    d_wN = 1'b1; d_wZ = 1'b1;       // C/V unchanged
+                end
+                endcase
+            end else begin
+                // ---- Group 010001: ir[9:7] select, high-register forms ----
+                case (ir[9:7])
+                3'b000, 3'b001: begin
+                    // ADD (reg) T2: d = {ir[7], ir[2:0]}, m = ir[6:3], no flags.
+                    // SP operands are the ADD (SP plus register) forms — same
+                    // additive semantics, so no special casing needed.
+                    rd_a     = {ir[7], ir[2:0]};
+                    rd_b     = ir[6:3];
+                    d_alu_op = ALU_ADD;
+                    d_rd     = {ir[7], ir[2:0]};
+                    d_wr_en  = 1'b1;
+                    if ({ir[7], ir[2:0]} == 4'd15) begin
+                        d_pc_write = 1'b1;           // ALUWritePC
+                        if (in_it && !last_in_it) cls = CLS_UNDEF;
+                    end
+                end
+                3'b010, 3'b011: begin
+                    // CMP (reg) T2: n = {ir[7], ir[2:0]}, m = ir[6:3], flags
+                    rd_a     = {ir[7], ir[2:0]};
+                    rd_b     = ir[6:3];
+                    d_alu_op = ALU_SUB;
+                    d_setflags = 1'b1;
+                    d_wN = 1'b1; d_wZ = 1'b1; d_wC = 1'b1; d_wV = 1'b1;
+                end
+                3'b100, 3'b101: begin
+                    // MOV (reg) T1: d = {ir[7], ir[2:0]}, m = ir[6:3], no flags
+                    rd_b      = ir[6:3];
+                    d_op1_sel = 2'd1;               // 0 + Rm
+                    d_alu_op  = ALU_ADD;
+                    d_rd      = {ir[7], ir[2:0]};
+                    d_wr_en   = 1'b1;
+                    if ({ir[7], ir[2:0]} == 4'd15) begin
+                        d_pc_write = 1'b1;
+                        if (in_it && !last_in_it) cls = CLS_UNDEF;
+                    end
+                end
+                3'b110: begin
+                    // BX: target = R[ir[6:3]]; BXWritePC in FSM.
+                    // Rm==PC or a non-last IT slot is UNPREDICTABLE -> UNDEF.
+                    rd_b        = ir[6:3];
+                    d_br_kind   = 3'd4;
+                    d_br_target = regs[ir[6:3]];
+                    d_br_taken  = 1'b1;
+                    if (ir[6:3] == 4'b1111 || (in_it && !last_in_it))
+                        cls = CLS_UNDEF;
+                end
+                default: begin
+                    // BLX (reg): LR = (epc+2)|1, then BXWritePC.
+                    // Same UNPREDICTABLE constraints as BX.
+                    rd_b        = ir[6:3];
+                    d_br_kind   = 3'd5;
+                    d_br_target = regs[ir[6:3]];
+                    d_br_taken  = 1'b1;
+                    if (ir[6:3] == 4'b1111 || (in_it && !last_in_it))
+                        cls = CLS_UNDEF;
+                end
+                endcase
+            end
+        end
+        // ====================================================================
+        // 01001 — LDR (literal): Rt=[10:8], offset = imm8*4, base Align(PC,4)
+        // ====================================================================
+        5'b01001: begin
+            cls         = CLS_LDR;
+            d_ls_literal = 1'b1;
+            d_ls_rt     = {1'b0, ir[10:8]};
+            d_imm       = {ir[7:0], 2'b00};
+        end
+        // ====================================================================
+        // 0101x — LDR/STR (register offset): op=[11:9], Rm=[8:6], Rn=[5:3],
+        //        Rt=[2:0]; addr = Rn + Rm
+        // ====================================================================
+        5'b01010, 5'b01011: begin
+            case ({ir[11], ir[10], ir[9]})
+            3'b000: begin // STR (word)
+                cls = CLS_STR;
+                rd_a = ir[5:3]; rd_b = ir[8:6]; rd_c = ir[2:0];
+                d_ls_regoff = 1'b1;
+            end
+            3'b001: begin // STRH
+                cls = CLS_STR;
+                rd_a = ir[5:3]; rd_b = ir[8:6]; rd_c = ir[2:0];
+                d_ls_regoff = 1'b1;
+                d_ls_size = 2'b01;
+            end
+            3'b010: begin // STRB
+                cls = CLS_STR;
+                rd_a = ir[5:3]; rd_b = ir[8:6]; rd_c = ir[2:0];
+                d_ls_regoff = 1'b1;
+                d_ls_size = 2'b10;
+            end
+            3'b011: begin // LDRSB
+                cls = CLS_LDR;
+                rd_a = ir[5:3]; rd_b = ir[8:6];
+                d_ls_regoff = 1'b1;
+                d_ls_size = 2'b10;
+                d_ls_sign = 1'b1;
+                d_ls_rt = {1'b0, ir[2:0]};
+            end
+            3'b100: begin // LDR (word)
+                cls = CLS_LDR;
+                rd_a = ir[5:3]; rd_b = ir[8:6];
+                d_ls_regoff = 1'b1;
+                d_ls_rt = {1'b0, ir[2:0]};
+            end
+            3'b101: begin // LDRH
+                cls = CLS_LDR;
+                rd_a = ir[5:3]; rd_b = ir[8:6];
+                d_ls_regoff = 1'b1;
+                d_ls_size = 2'b01;
+                d_ls_rt = {1'b0, ir[2:0]};
+            end
+            3'b110: begin // LDRB
+                cls = CLS_LDR;
+                rd_a = ir[5:3]; rd_b = ir[8:6];
+                d_ls_regoff = 1'b1;
+                d_ls_size = 2'b10;
+                d_ls_rt = {1'b0, ir[2:0]};
+            end
+            default: begin // LDRSH
+                cls = CLS_LDR;
+                rd_a = ir[5:3]; rd_b = ir[8:6];
+                d_ls_regoff = 1'b1;
+                d_ls_size = 2'b01;
+                d_ls_sign = 1'b1;
+                d_ls_rt = {1'b0, ir[2:0]};
+            end
+            endcase
+        end
+        // ====================================================================
+        // Immediate-offset LDR/STR (Tables A5-5..A5-8)
+        // ====================================================================
+        5'b01100: begin // STR (imm) word: imm5*4
+            cls = CLS_STR;
+            rd_a = ir[5:3]; rd_c = ir[2:0];
+            d_imm = {ir[10:6], 2'b00};
+        end
+        5'b01101: begin // LDR (imm) word
+            cls = CLS_LDR;
+            rd_a = ir[5:3];
+            d_imm = {ir[10:6], 2'b00};
+            d_ls_rt = {1'b0, ir[2:0]};
+        end
+        5'b01110: begin // STRB (imm)
+            cls = CLS_STR;
+            rd_a = ir[5:3]; rd_c = ir[2:0];
+            d_imm = {27'd0, ir[10:6]};
+            d_ls_size = 2'b10;
+        end
+        5'b01111: begin // LDRB (imm)
+            cls = CLS_LDR;
+            rd_a = ir[5:3];
+            d_imm = {27'd0, ir[10:6]};
+            d_ls_size = 2'b10;
+            d_ls_rt = {1'b0, ir[2:0]};
+        end
+        5'b10000: begin // STRH (imm): imm5*2
+            cls = CLS_STR;
+            rd_a = ir[5:3]; rd_c = ir[2:0];
+            d_imm = {ir[10:6], 1'b0};
+            d_ls_size = 2'b01;
+        end
+        5'b10001: begin // LDRH (imm)
+            cls = CLS_LDR;
+            rd_a = ir[5:3];
+            d_imm = {ir[10:6], 1'b0};
+            d_ls_size = 2'b01;
+            d_ls_rt = {1'b0, ir[2:0]};
+        end
+        5'b10010: begin // STR (imm) SP: imm8*4
+            cls = CLS_STR;
+            rd_c = {1'b0, ir[10:8]};
+            d_ls_sp = 1'b1;
+            d_imm = {ir[7:0], 2'b00};
+        end
+        5'b10011: begin // LDR (imm) SP: imm8*4
+            cls = CLS_LDR;
+            d_ls_sp = 1'b1;
+            d_imm = {ir[7:0], 2'b00};
+            d_ls_rt = {1'b0, ir[10:8]};
+        end
+        // ====================================================================
+        // 10100 — ADR (16-bit): deferred (gas emits 32-bit ADD.W instead)
+        // ====================================================================
+        5'b10100: begin
+            cls = CLS_UNDEF;
+        end
+        // ====================================================================
+        // 10101 — ADD (SP plus imm8): Rd = SP + imm8*4, no flags
+        // ====================================================================
+        5'b10101: begin
+            rd_a      = 4'd13;                  // SP
+            d_op2_imm = 1'b1;
+            d_imm     = {ir[7:0], 2'b00};
+            d_alu_op  = ALU_ADD;
+            d_rd      = {1'b0, ir[10:8]};
+            d_wr_en   = 1'b1;
+        end
+        // ====================================================================
+        // 10110 — 0xB0..0xB7: ADD/SUB SP imm7, CBZ, sign/zero extend, PUSH
+        // ====================================================================
+        5'b10110: begin
+            case (ir[10:8])
+            3'b000: begin // ADD/SUB (SP plus imm7): SP +/- imm7*4, no flags
+                rd_a      = 4'd13;
+                d_op2_imm = 1'b1;
+                d_imm     = {23'd0, ir[6:0], 2'b00};
+                d_alu_op  = ir[7] ? ALU_SUB : ALU_ADD;
+                d_rd      = 4'd13;
+                d_wr_en   = 1'b1;
+            end
+            3'b001, 3'b011: begin // CBZ (0xB1/0xB3, i = ir[9]): iff Rn == 0
+                if (in_it) begin
+                    cls = CLS_UNDEF;
+                end else begin
+                    d_br_kind   = 3'd2;
+                    d_br_target = pc_op + {25'd0, ir[9], ir[7:3], 1'b0};
+                    d_br_taken  = (regs[ir[2:0]] == 32'd0);
+                end
+            end
+            3'b010: begin // SXTB / SXTH / UXTB / UXTH (no flags)
+                rd_b = ir[5:3];
+                d_rd = {1'b0, ir[2:0]};
+                d_wr_en = 1'b1;
+                d_res_cls = 2'd2;
+                case (ir[7:6])
+                    2'b00:   d_ext_op = 3'd1;    // SXTH
+                    2'b01:   d_ext_op = 3'd0;    // SXTB
+                    2'b10:   d_ext_op = 3'd3;    // UXTH
+                    default: d_ext_op = 3'd2;    // UXTB
+                endcase
+            end
+            3'b100, 3'b101: begin // PUSH (M = LR select = ir[8])
+                if (ir[8] == 1'b0 && ir[7:0] == 8'd0) begin
+                    cls = CLS_UNDEF;             // empty list
+                end else begin
+                    d_bt_mode  = 2'd0;
+                    d_bt_store = 1'b1;
+                    d_bt_base  = 4'd13;
+                    d_bt_wb    = 1'b1;
+                    d_bt_list  = {1'b0, ir[8], 6'd0, ir[7:0]};
+                    cls = CLS_BT;
+                end
+            end
+            default: cls = CLS_UNDEF;            // 110 / 111 (0xB6/0xB7): reserved
+            endcase
+        end
+        // ====================================================================
+        // 10111 — 0xB8..0xBF: CBNZ, REV family, POP, BKPT, IT/hints
+        // ====================================================================
+        5'b10111: begin
+            case (ir[10:8])
+            3'b000: cls = CLS_UNDEF;             // 0xB8: reserved
+            3'b001, 3'b011: begin // CBNZ (0xB9/0xBB, i = ir[9]): iff Rn != 0
+                if (in_it) begin
+                    cls = CLS_UNDEF;
+                end else begin
+                    d_br_kind   = 3'd3;
+                    d_br_target = pc_op + {25'd0, ir[9], ir[7:3], 1'b0};
+                    d_br_taken  = (regs[ir[2:0]] != 32'd0);
+                end
+            end
+            3'b010: begin // REV / REV16 / REVSH (no flags)
+                rd_b = ir[5:3];
+                d_rd = {1'b0, ir[2:0]};
+                d_wr_en = 1'b1;
+                d_res_cls = 2'd2;
+                case (ir[7:6])
+                    2'b00:   d_ext_op = 3'd4;    // REV
+                    2'b01:   d_ext_op = 3'd5;    // REV16
+                    2'b10:   cls = CLS_UNDEF;    // reserved
+                    default: d_ext_op = 3'd6;    // REVSH
+                endcase
+            end
+            3'b100, 3'b101: begin // POP (P = PC select = ir[8])
+                if (ir[8] == 1'b0 && ir[7:0] == 8'd0) begin
+                    cls = CLS_UNDEF;             // empty list
+                end else begin
+                    d_bt_mode  = 2'd1;
+                    d_bt_store = 1'b0;
+                    d_bt_base  = 4'd13;
+                    d_bt_wb    = 1'b0;           // SP updated at init
+                    d_bt_list  = {ir[8], 7'd0, ir[7:0]};
+                    cls = CLS_BT;
+                end
+            end
+            3'b110: begin // BKPT
+                cls = CLS_HALT;
+                d_halt_cause = HALT_BKPT;
+            end
+            default: begin // 3'b111 — IT and hints (0xBFxx)
+                if (ir[3:0] == 4'd0) begin
+                    // Hint space (Table A5-7: opB==0000). Allocated hints
+                    // (NOP/YIELD/WFE/WFI/SEV) provide IMPLEMENTATION
+                    // DEFINED behavior or act as a NOP; unallocated hint
+                    // encodings must execute as NOPs (§A5.2). Phase 3 has
+                    // no event model, power management, or observable
+                    // barrier ordering (single master, single-cycle
+                    // slaves), so every hint executes as a NOP.
+                    d_nop = 1'b1;
+                end else begin
+                    // IT: ITSTATE <= ir[7:0] (= firstcond:mask).
+                    // Table A7-3: mask 1000/x100/xx10/xxx1 encodes 1/2/3/4
+                    // slots with the polarity bits above the marker — every
+                    // nonzero mask is encodable, so no mask validity check
+                    // is needed. firstcond != 1111; AL requires
+                    // BitCount(mask) == 1 (no inverted slots). IT inside an
+                    // IT block is UNPREDICTABLE -> UNDEF.
+                    if (in_it || ir[7:4] == 4'b1111 ||
+                        (ir[7:4] == 4'b1110 &&
+                         popcount5({12'd0, ir[3:0]}) != 5'd1))
+                        cls = CLS_UNDEF;
+                    else
+                        d_it_en = 1'b1;
+                end
+            end
+            endcase
+        end
+        // ====================================================================
+        // 11000 / 11001 — STM / LDM (T1): base and list are R0-R7 only
+        // ====================================================================
+        5'b11000, 5'b11001: begin
+            if (ir[7:0] == 8'd0) begin
+                cls = CLS_UNDEF;                 // empty list
+            end else begin
+                d_bt_mode  = ir[11] ? 2'd3 : 2'd2;   // 2 STM, 3 LDM
+                d_bt_store = ~ir[11];                // STM stores, LDM loads
+                d_bt_base  = {1'b0, ir[10:8]};
+                d_bt_list  = {8'd0, ir[7:0]};
+                // writeback iff base not in list (ir[8..15]==0 -> R8-R15 wb)
+                d_bt_wb    = !ir[ir[10:8]];
+                cls = CLS_BT;
+            end
+        end
+        // ====================================================================
+        // 1101x — B<cond> / SVC / UDF
+        // ====================================================================
+        5'b11010, 5'b11011: begin
+            if (ir[11:8] == 4'b1111) begin       // SVC
+                cls = CLS_HALT;
+                d_halt_cause = HALT_SVC;
+            end else if (ir[11:8] == 4'b1110) begin // UDF (permanently undefined)
+                cls = CLS_HALT;
+                d_halt_cause = HALT_UDF;
+            end else begin                       // B<cond> T1
+                // T1 is conditional in its own right and is UNPREDICTABLE
+                // inside an IT block -> UNDEF here.
+                if (in_it) begin
+                    cls = CLS_UNDEF;
+                end else begin
+                    d_br_kind   = 3'd1;
+                    d_br_target = pc_op + {{23{ir[7]}}, ir[7:0], 1'b0};
+                    d_br_taken  = 1'b1;   // gating via cond_cur = ir[11:8]
+                end
+            end
+        end
+        // ====================================================================
+        // 11100 — B (unconditional) T2
+        // ====================================================================
+        5'b11100: begin
+            // "All other instructions": inside an IT block this is gated by
+            // ITSTATE (CurrentCond), and is only permitted as the last
+            // instruction of the block.
+            if (in_it && !last_in_it) begin
+                cls = CLS_UNDEF;
+            end else begin
+                d_br_kind   = 3'd1;
+                d_br_target = pc_op + {{20{ir[10]}}, ir[10:0], 1'b0};
+                d_br_taken  = 1'b1;
+            end
+        end
+        // ====================================================================
+        // 11101..11111 — 32-bit (.W) encodings: later phase
+        // ====================================================================
+        default: begin
+            cls = CLS_UNDEF;
+        end
+        endcase
+    end
+
+    // =========================================================================
+    // Main FSM.
+    //
+    // Bus protocol: request signals are registered in the *_REQ states and are
+    // high for exactly one clock; the single-cycle slaves return rvalid/rdata/
+    // error on the following clock, which the *_W states sample.
+    // =========================================================================
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            state        <= S_RST_SP;
+            m_req        <= 1'b0;
+            m_addr       <= 32'd0;
+            m_we         <= 1'b0;
+            m_wdata      <= 32'd0;
+            m_strb       <= 4'b0000;
+            itstate      <= 8'd0;
+            n_flag       <= 1'b0;
+            z_flag       <= 1'b0;
+            c_flag       <= 1'b0;
+            v_flag       <= 1'b0;
+            halt_cause_r <= HALT_NONE;
+            epc_r        <= 32'd0;
+            ir_r         <= 16'd0;
+            bt_addr      <= 32'd0;
+            bt_i         <= 5'd0;
+            bt_cur_reg   <= 4'd0;
+            bt_count     <= 5'd0;
+            bt_wb_val    <= 32'd0;
+            // Simulation convenience: clear the register file (real hardware
+            // leaves R0-R12 UNKNOWN; R13/R15 come from the vector fetch).
+            for (bi = 0; bi < 16; bi = bi + 1)
+                regs[bi] <= 32'd0;
+        end else begin
+            case (state)
+            // ---- reset: architectural vector fetch ----
+            S_RST_SP: begin
+                m_req  <= 1'b1;
+                m_addr <= 32'h0000_0000;
+                m_we   <= 1'b0;
+                m_strb <= 4'b0000;
+                state  <= S_RST_SP_W;
+            end
+            S_RST_SP_W: begin
+                m_req <= 1'b0;
+                if (m_rvalid) begin
+                    if (m_error) begin
+                        halt_cause_r <= HALT_BUSERR;
+                        state <= S_HALT;
+                    end else begin
+                        regs[13] <= m_rdata;       // initial MSP
+                        state    <= S_RST_PC;
+                    end
+                end
+            end
+            S_RST_PC: begin
+                m_req  <= 1'b1;
+                m_addr <= 32'h0000_0004;
+                m_we   <= 1'b0;
+                m_strb <= 4'b0000;
+                state  <= S_RST_PC_W;
+            end
+            S_RST_PC_W: begin
+                m_req <= 1'b0;
+                if (m_rvalid) begin
+                    if (m_error) begin
+                        halt_cause_r <= HALT_BUSERR;
+                        state <= S_HALT;
+                    end else begin
+                        regs[15] <= {m_rdata[31:1], 1'b0}; // reset vector, bit0 masked
+                        state    <= S_FETCH;
+                    end
+                end
+            end
+            // ---- fetch ----
+            S_FETCH: begin
+                m_req  <= 1'b1;
+                m_addr <= regs[15];
+                m_we   <= 1'b0;
+                m_strb <= 4'b0000;
+                epc_r  <= regs[15];
+                state  <= S_FETCH_W;
+            end
+            S_FETCH_W: begin
+                m_req <= 1'b0;
+                if (m_rvalid) begin
+                    if (m_error) begin
+                        halt_cause_r <= HALT_BUSERR;
+                        state <= S_HALT;
+                    end else begin
+                        // Halfword lane select: the ROM returns the whole
+                        // word containing m_addr; a halfword at an address
+                        // with bit[1]==1 lives in the upper half.
+                        ir_r    <= m_addr[1] ? m_rdata[31:16]
+                                             : m_rdata[15:0];
+                        regs[15] <= regs[15] + 32'd2;  // epc+2 during execute
+                        state   <= S_DEC;
+                    end
+                end
+            end
+            // ---- decode dispatch ----
+            S_DEC: begin
+                case (cls)
+                CLS_ALU: state <= S_EXEC;
+                CLS_LDR: state <= S_LDR_REQ;
+                CLS_STR: state <= S_STR_REQ;
+                CLS_BT: begin
+                    bt_count <= popcount5(d_bt_list);
+                    bt_i     <= 5'd0;
+                    case (d_bt_mode)
+                    2'd0: begin
+                        // PUSH: SP pre-decrements; stores run up from there
+                        bt_addr   <= regs[13] - {25'd0, popcount5(d_bt_list), 2'b00};
+                        bt_wb_val <= regs[13] - {25'd0, popcount5(d_bt_list), 2'b00};
+                    end
+                    2'd1: begin
+                        // POP: SP updated first; loads run up from the old SP
+                        bt_addr  <= regs[13];
+                        regs[13] <= regs[13] + {25'd0, popcount5(d_bt_list), 2'b00};
+                    end
+                    default: begin
+                        // STM / LDM: base register value, writeback computed
+                        bt_addr   <= regs[d_bt_base];
+                        bt_wb_val <= regs[d_bt_base]
+                                  + {25'd0, popcount5(d_bt_list), 2'b00};
+                    end
+                    endcase
+                    state <= S_BT_REQ;
+                end
+                CLS_HALT: begin
+                    halt_cause_r <= d_halt_cause;
+                    state <= S_HALT;
+                end
+                default: begin // CLS_UNDEF
+                    halt_cause_r <= HALT_UNDEF;
+                    state <= S_HALT;
+                end
+                endcase
+            end
+            // ---- single-cycle execute ----
+            S_EXEC: begin : exec_state
+                reg [3:0] nxt;
+                nxt = S_FETCH;
+                // ITAdvance for every non-IT instruction decoded in a block
+                // (executed or not — the block must always progress).
+                if (in_it && !d_it_en)
+                    itstate <= (itstate[2:0] == 3'd0) ? 8'd0
+                                                      : {itstate[7:5], itstate[4:0] << 1};
+                if (cond_pass) begin
+                    if (d_it_en) begin
+                        itstate <= ir[7:0];       // ITSTATE <= firstcond:mask
+                    end else if (!d_nop && (d_br_kind != 3'd0)) begin
+                        if (d_br_taken) begin
+                            case (d_br_kind)
+                            3'd1, 3'd2, 3'd3:
+                                regs[15] <= d_br_target;
+                            3'd4: begin
+                                // BX: BXWritePC
+                                if (d_br_target[0])
+                                    regs[15] <= {d_br_target[31:1], 1'b0};
+                                else begin
+                                    halt_cause_r <= HALT_PCFULT;
+                                    nxt = S_HALT;
+                                end
+                            end
+                            default: begin
+                                // BLX: LR = (epc+2)|1, then BXWritePC
+                                regs[14] <= regs[15] | 32'd1;
+                                if (d_br_target[0])
+                                    regs[15] <= {d_br_target[31:1], 1'b0};
+                                else begin
+                                    halt_cause_r <= HALT_PCFULT;
+                                    nxt = S_HALT;
+                                end
+                            end
+                            endcase
+                        end
+                    end else begin
+                        if (d_wr_en) begin
+                            if (d_pc_write)
+                                regs[15] <= {exec_result[31:1], 1'b0}; // ALUWritePC
+                            else
+                                regs[d_rd] <= exec_result;
+                        end
+                        if (d_setflags && !d_pc_write) begin
+                            if (d_wN) n_flag <= exec_result[31];
+                            if (d_wZ) z_flag <= (exec_result == 32'd0);
+                            if (d_wC) c_flag <= alu_carry;
+                            if (d_wV) v_flag <= alu_ovf;
+                        end
+                    end
+                end
+                state <= nxt;
+            end : exec_state
+            // ---- load ----
+            S_LDR_REQ: begin
+                m_req  <= 1'b1;
+                m_addr <= ls_addr;
+                m_we   <= 1'b0;
+                m_strb <= 4'b0000;
+                state  <= S_LDR_W;
+            end
+            S_LDR_W: begin
+                m_req <= 1'b0;
+                if (m_rvalid) begin
+                    if (m_error) begin
+                        halt_cause_r <= HALT_BUSERR;
+                        state <= S_HALT;
+                    end else if (d_ls_rt == 4'd15) begin
+                        // LoadWritePC (e.g. LDR literal into PC)
+                        if (ld_ext[0])
+                            regs[15] <= {ld_ext[31:1], 1'b0};
+                        else begin
+                            halt_cause_r <= HALT_PCFULT;
+                            state <= S_HALT;
+                        end
+                    end else begin
+                        regs[d_ls_rt] <= ld_ext;
+                        state <= S_FETCH;
+                    end
+                end
+            end
+            // ---- store ----
+            // Byte-lane convention (§A3.3 / AMBA): the stored value must be
+            // presented on the wdata lanes selected by m_strb, i.e. a byte
+            // store to lane L drives wdata[8*L +: 8] and a halfword store
+            // to lane 2 drives wdata[31:16].
+            S_STR_REQ: begin
+                m_req  <= 1'b1;
+                m_addr <= ls_addr;
+                m_we   <= 1'b1;
+                case (d_ls_size)
+                    2'b00: begin                    // word
+                        m_wdata <= rc_data;
+                        m_strb  <= 4'b1111;
+                    end
+                    2'b01: begin                    // halfword
+                        m_wdata <= ls_addr[1] ? {rc_data[15:0], 16'd0}
+                                              : {16'd0, rc_data[15:0]};
+                        m_strb  <= ls_addr[1] ? 4'b1100 : 4'b0011;
+                    end
+                    default: begin                  // byte
+                        case (ls_addr[1:0])
+                            2'd0: m_wdata <= {24'd0, rc_data[7:0]};
+                            2'd1: m_wdata <= {16'd0, rc_data[7:0], 8'd0};
+                            2'd2: m_wdata <= {8'd0,  rc_data[7:0], 16'd0};
+                            default: m_wdata <= {rc_data[7:0], 24'd0};
+                        endcase
+                        m_strb <= 4'b0001 << ls_addr[1:0];
+                    end
+                endcase
+                state <= S_STR_W;
+            end
+            S_STR_W: begin
+                m_req <= 1'b0;
+                if (m_rvalid) begin
+                    if (m_error) begin
+                        halt_cause_r <= HALT_BUSERR;
+                        state <= S_HALT;
+                    end else begin
+                        state <= S_FETCH;
+                    end
+                end
+            end
+            // ---- block transfer ----
+            S_BT_REQ: begin
+                // next set list bit >= bt_i
+                found  = 1'b0;
+                next_b = 5'd16;
+                for (bi = 0; bi < 16; bi = bi + 1) begin
+                    if (!found && (bi >= bt_i) && d_bt_list[bi]) begin
+                        next_b = bi[4:0];
+                        found  = 1'b1;
+                    end
+                end
+                if (found) begin
+                    m_req      <= 1'b1;
+                    m_addr     <= bt_addr;
+                    m_we       <= d_bt_store;
+                    m_wdata    <= d_bt_store ? regs[next_b] : 32'd0;
+                    m_strb     <= 4'b1111;
+                    bt_cur_reg <= next_b[3:0];
+                    bt_addr    <= bt_addr + 32'd4;
+                    bt_i       <= next_b + 5'd1;
+                    state      <= S_BT_W;
+                end else begin
+                    m_req <= 1'b0;
+                    state <= S_BT_WB;
+                end
+            end
+            S_BT_W: begin
+                m_req <= 1'b0;
+                if (m_rvalid) begin
+                    if (m_error) begin
+                        halt_cause_r <= HALT_BUSERR;
+                        state <= S_HALT;
+                    end else if (!d_bt_store && (bt_cur_reg == 4'd15)) begin
+                        // LoadWritePC (POP/LDM with PC in the list)
+                        if (m_rdata[0])
+                            regs[15] <= {m_rdata[31:1], 1'b0};
+                        else begin
+                            halt_cause_r <= HALT_PCFULT;
+                            state <= S_HALT;
+                        end
+                    end else begin
+                        if (!d_bt_store)
+                            regs[bt_cur_reg] <= m_rdata;
+                        state <= S_BT_REQ;
+                    end
+                end
+            end
+            S_BT_WB: begin
+                if (d_bt_wb)
+                    regs[d_bt_base] <= bt_wb_val;
+                state <= S_FETCH;
+            end
+            // ---- halt ----
+            S_HALT: begin
+                m_req <= 1'b0;
+            end
+            default: state <= S_HALT;
+            endcase
+        end
+    end
+
+    // =========================================================================
+    // Outputs.
+    // =========================================================================
+    assign halted     = (state == S_HALT);
+    assign halt_cause = halt_cause_r;
+    assign dbg_pc     = epc_r;
+    assign dbg_ir     = ir_r;
+    assign dbg_state  = state;
+
+endmodule
