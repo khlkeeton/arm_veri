@@ -15,7 +15,10 @@ keeps the full regression suite green, and is exercised by GitHub Actions.
 | Scope | Part A (application level: programers' model, memory model, instruction set), Part B (system level: exception model, address map, SCS/NVIC/SysTick, CPUID, system instructions). Part C (debug) and the optional Floating-point Extension (A2.5/A6) are **out of scope** for this implementation and tracked in the roadmap below. |
 
 Key architectural facts extracted from the spec and used by this design are summarised in
-[`docs/SPEC_NOTES.md`](docs/SPEC_NOTES.md).
+[`docs/SPEC_NOTES.md`](docs/SPEC_NOTES.md). The 16-bit Thumb instruction encodings
+cross-checked against both the spec and the GNU assembler are tabulated in
+[`docs/ENCODINGS.md`](docs/ENCODINGS.md) (reproduce the byte dump with
+`scripts/enc_probe.sh`).
 
 ## Target architecture (implemented SoC)
 
