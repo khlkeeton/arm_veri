@@ -57,6 +57,11 @@
 //                the LDM-with-PC branch and flag immunity) plus the
 //                step-10 UNDEF guards (Rn==15, count<2, PC&&LR, W&&base,
 //                the fixed-0 bit, PC-in-STM, PC-in-non-last-IT).
+//   Scenarios 65..66: Phase 5 step 11 — conditional B<c>.W (T3):
+//                taken/not-taken across NE/GE/LT/HI, forward and
+//                backward offsets, the loop form, plus the UNDEF
+//                guards (IT-block use — even the last slot — and the
+//                hand-encoded cond 1110/1111 redirects).
 //
 // The m_req bus-master protocol (single-cycle request pulses, no rvalid
 // without a request) is monitored continuously.
@@ -2301,6 +2306,90 @@ module tb_core;
             //       is slot 1 of 2 (not last) -> UNDEF.
             run_hw_image("s64k ldm pc in IT", 16'h2000, 16'hBF0C, 16'hE8B0,
                          16'h8002, 16'h0000, 4, HALT_UNDEF);
+
+            // s65: conditional B<c>.W (T3, step 11).  hw1 = 11110 S cond
+            //      imm6, hw2 = 1 0 J1 0 J2 imm11; imm32 =
+            //      SignExtend(S:J2:J1:imm6:imm11:'0', 32).  Six parts:
+            //      P1 NE taken forward, P2 NE not-taken forward (filler
+            //      runs), P3 LT taken (N!=V after cmp 1,2 — same-sign
+            //      operands cannot overflow), P4 GE not taken with P3's
+            //      flags still live (movw/branch write no flags), P5 a
+            //      backward bne.w loop (taken twice, falls through on
+            //      Z=1), P6 HI taken (C=1, Z=0).  Results:
+            //      r8=0x1111 r9=0x2222 r10=0x3333 r11=0x4444 r12=0x5555
+            //      r0=0x7777; the flags must survive the whole run
+            //      (N=0 Z=0 C=1 V=0 — the last flag writer is P6's cmp).
+            clear_sram;
+            clear_rom_head;
+            u_rom.mem[0] = 32'h2000_1000;   // initial MSP
+            u_rom.mem[1] = 32'h0000_0009;   // reset vector -> 0x08 | 1
+            poke_hw(32'h08, 16'h2001); poke_hw(32'h0A, 16'h2102); // movs r0,#1 / r1,#2
+            poke_hw(32'h0C, 16'h4288);             // cmp r0, r1 (Z=0 -> NE)
+            poke_hw(32'h0E, 16'hF040); poke_hw(32'h10, 16'h8003); // bne.w .L65a
+            poke_hw(32'h12, 16'hF64A); poke_hw(32'h14, 16'h28AA); // movw r8,#0xAAAA
+            poke_hw(32'h16, 16'hE001);             // b .L65an
+            poke_hw(32'h18, 16'hF241); poke_hw(32'h1A, 16'h1811); // movw r8,#0x1111
+            poke_hw(32'h1C, 16'h2005); poke_hw(32'h1E, 16'h2105); // movs r0,#5 / r1,#5
+            poke_hw(32'h20, 16'h4288);             // cmp r0, r1 (Z=1 -> !NE)
+            poke_hw(32'h22, 16'hF040); poke_hw(32'h24, 16'h8003); // bne.w .L65b
+            poke_hw(32'h26, 16'hF242); poke_hw(32'h28, 16'h2922); // movw r9,#0x2222
+            poke_hw(32'h2A, 16'hE001);             // b .L65bn
+            poke_hw(32'h2C, 16'hF64B); poke_hw(32'h2E, 16'h39BB); // movw r9,#0xBBBB
+            poke_hw(32'h30, 16'h2001); poke_hw(32'h32, 16'h2102); // movs r0,#1 / r1,#2
+            poke_hw(32'h34, 16'h4288);             // cmp r0, r1 (N=1 V=0 -> LT)
+            poke_hw(32'h36, 16'hF2C0); poke_hw(32'h38, 16'h8003); // blt.w .L65c
+            poke_hw(32'h3A, 16'hF64C); poke_hw(32'h3C, 16'h4ACC); // movw r10,#0xCCCC
+            poke_hw(32'h3E, 16'hE001);             // b .L65cn
+            poke_hw(32'h40, 16'hF243); poke_hw(32'h42, 16'h3A33); // movw r10,#0x3333
+            poke_hw(32'h44, 16'hF280); poke_hw(32'h46, 16'h8003); // bge.w .L65d
+            poke_hw(32'h48, 16'hF244); poke_hw(32'h4A, 16'h4B44); // movw r11,#0x4444
+            poke_hw(32'h4C, 16'hE001);             // b .L65dn
+            poke_hw(32'h4E, 16'hF64D); poke_hw(32'h50, 16'h5BDD); // movw r11,#0xDDDD
+            poke_hw(32'h52, 16'h2003);             // movs r0, #3
+            poke_hw(32'h54, 16'h3801);             // subs r0, #1   (.L65e)
+            poke_hw(32'h56, 16'hF47F); poke_hw(32'h58, 16'hAFFD); // bne.w .L65e (back)
+            poke_hw(32'h5A, 16'hF245); poke_hw(32'h5C, 16'h5C55); // movw r12,#0x5555
+            poke_hw(32'h5E, 16'h2005); poke_hw(32'h60, 16'h2103); // movs r0,#5 / r1,#3
+            poke_hw(32'h62, 16'h4288);             // cmp r0, r1 (C=1 Z=0 -> HI)
+            poke_hw(32'h64, 16'hF200); poke_hw(32'h66, 16'h8003); // bhi.w .L65f
+            poke_hw(32'h68, 16'hF246); poke_hw(32'h6A, 16'h6066); // movw r0,#0x6666
+            poke_hw(32'h6C, 16'hE001);             // b .L65fn
+            poke_hw(32'h6E, 16'hF247); poke_hw(32'h70, 16'h7077); // movw r0,#0x7777
+            poke_hw(32'h72, 16'hDF00);             // svc 0
+            do_reset;
+            run_to_halt(400, ok);
+            check(ok, "s65: no halt within cycle cap");
+            if (ok) begin
+                check(halt_cause === HALT_SVC, "s65: halt cause != SVC");
+                chk_reg( 8, 32'h0000_1111, "s65");  // P1: NE taken
+                chk_reg( 9, 32'h0000_2222, "s65");  // P2: NE not taken
+                chk_reg(10, 32'h0000_3333, "s65");  // P3: LT taken
+                chk_reg(11, 32'h0000_4444, "s65");  // P4: GE not taken
+                chk_reg(12, 32'h0000_5555, "s65");  // P5: backward loop exit
+                chk_reg( 0, 32'h0000_7777, "s65");  // P6: HI taken
+                check(u_core.n_flag === 1'b0, "s65 N unchanged");
+                check(u_core.z_flag === 1'b0, "s65 Z unchanged");
+                check(u_core.c_flag === 1'b1, "s65 C unchanged");
+                check(u_core.v_flag === 1'b0, "s65 V unchanged");
+            end
+
+            // s66: step-11 UNDEF guards.  B<c>.W is NOT permitted inside an
+            //      IT block — even as the last instruction (unlike B/BL .W
+            //      T4).  gas rewrites bal.w to the T4 form, so the cond-111x
+            //      redirect (UDF/SVC/hints space, phase 8) is only reachable
+            //      by hand; both hand encodings keep a valid T3 target so
+            //      the UNDEF must come from the cond rule, not a bad offset.
+            run_hw_image("s66a b<c>.w last slot", 16'hBF0C, 16'h2000,
+                         16'hF040, 16'h8002, 16'h0000, 4, HALT_UNDEF);
+            run_hw_image("s66b b<c>.w slot 1/2",  16'hBF0C, 16'hF040,
+                         16'h8002, 16'h2000, 16'h0000, 4, HALT_UNDEF);
+            //      cond 1110/1111 pack into hw1 = 11110 S 111x imm6: the
+            //      F380/F3C0 shells — the same hw1 the MRS family uses,
+            //      matching the spec's "SEE Related encodings" redirect.
+            run_hw_image("s66c b.w cond 1110",    16'hF380, 16'h8002,
+                         16'h0000, 16'h0000, 16'h0000, 2, HALT_UNDEF);
+            run_hw_image("s66d b.w cond 1111",    16'hF3C0, 16'h8002,
+                         16'h0000, 16'h0000, 16'h0000, 2, HALT_UNDEF);
         end
     endtask
 

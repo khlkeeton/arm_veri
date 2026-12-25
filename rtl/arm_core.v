@@ -20,7 +20,8 @@
 //     family — LDM/LDMIA, STM/STMIA, LDMDB, STMDB with the PC/LR list
 //     slots and LoadWritePC.
 //   * Branches: B, B<cond>, CBZ, CBNZ, BX, BLX (reg), MOV/ADD-to-PC;
-//     32-bit unconditional B/BL .W (Phase 5).
+//     32-bit unconditional B/BL .W (T4) and conditional B<c>.W (T3)
+//     (Phase 5).
 //   * 32-bit Thumb-2 (.W, Phase 5, partial): MOVW/MOVT, LDR (literal) .W,
 //     LDR/STR (immediate) .W (incl. the SP-relative Rn==13 form), the
 //     byte/halfword immediate family — LDRB/LDRH/STRB/STRH .W plus
@@ -204,6 +205,15 @@ module arm_core (
     wire [24:0] br32_imm25 = {ir[10], ~(ir2[13] ^ ir[10]), ~(ir2[11] ^ ir[10]),
                               ir[9:0], ir2[10:0], 1'b0};
     wire [31:0] br32_imm   = {{7{br32_imm25[24]}}, br32_imm25};
+
+    // 32-bit B<c>.W branch offset (A7.7.12 encoding T3):
+    //   imm32 = SignExtend(S:J2:J1:imm6:imm11:'0', 32)
+    //   S = ir[10], J1 = ir2[13], J2 = ir2[11], imm6 = ir[5:0],
+    //   imm11 = ir2[10:0].  hw1 = 11110 S cond[3:0] imm6; hw2 = 1 0 J1 0
+    //   J2 imm11 — hw2[12]==0 (with hw2[15]==1) is what separates T3 from
+    //   the T4 B/BL .W forms (hw2[12]==1).
+    wire [20:0] br3_imm21 = {ir[10], ir2[11], ir2[13], ir[5:0], ir2[10:0], 1'b0};
+    wire [31:0] br3_imm   = {{11{br3_imm21[20]}}, br3_imm21};
 
     // 32-bit MOVW / MOVT immediate (DDI0403E.e A7.7.76 encoding T3, A7.7.79):
     //   imm16 = imm4:i:imm3:imm8 = ir[3:0] : ir[10] : ir2[14:12] : ir2[7:0].
@@ -527,9 +537,15 @@ module arm_core (
     // permitted as the last instruction) it is gated by ITSTATE.IT<7:4>.
     wire is_b_cond  = (ir[15:12] == 4'b1101) &&
                       (ir[11:8] != 4'b1111) && (ir[11:8] != 4'b1110);
-    wire [3:0] cond_cur = is_b_cond ? ir[11:8]     :
-                          in_it     ? itstate[7:4] :
-                                      4'b1110;
+    // B<c>.W (T3) is conditional in its own right as well — its cond field
+    // is ir[9:6].  The decoder UNDEFs cond 111x and any use inside an IT
+    // block, so is_b_cond32 only ever feeds cond_cur for a real T3 branch.
+    wire is_b_cond32 = (ir[15:11] == 5'b11110) && ir2[15] && !ir2[14] &&
+                       !ir2[12] && (ir[9:7] != 3'b111);
+    wire [3:0] cond_cur = is_b_cond    ? ir[11:8]     :
+                          is_b_cond32  ? ir[9:6]      :
+                          in_it        ? itstate[7:4] :
+                                         4'b1110;
 
     reg cond_base_pass;
     always @* begin
@@ -1300,8 +1316,9 @@ module arm_core (
         //     ir[10]==0: the ten Table A5-22 ops (AND BIC ORR ORN EOR ADD
         //     ADC SBC SUB RSB) plus the TST/TEQ/CMP/CMN and MOV/MVN aliases
         //     and the ADD/SUB SP forms
-        //   * unconditional B/BL .W — "Branches and miscellaneous control"
-        //     group (ir[15:11]==11110, branch sub-class flagged by ir2[15])
+        //   * B/BL .W (T4) and B<c>.W (T3) — "Branches and miscellaneous
+        //     control" group (ir[15:11]==11110, branch sub-class flagged by
+        //     ir2[15]; T4 vs T3 picked by ir2[12])
         //   * MOVW (MOV immediate T3) / MOVT — ir[15:11]==11110 with
         //     ir[9:4]==100100 (MOVW) / 101100 (MOVT); hw2 = 0 imm3 Rd imm8
         //   * data processing (modified immediate) — ir[15:11]==11110 with
@@ -1577,20 +1594,45 @@ module arm_core (
                 default: cls = CLS_UNDEF;  // unallocated ops (incl. v7E-M PKHBT)
                 endcase
             end else if (ir[15:11] == 5'b11110 && ir2[15] == 1'b1) begin
-                // B .W: ir2[14]==0.  BL .W: ir2[14]==1.  (MSR/MRS/hints/UDF
-                // share this group but are not decoded yet and are absent from
-                // phase-5 tests.)  B/BL .W is UNPREDICTABLE inside a non-last
-                // IT slot -> UNDEF.
-                if (in_it && !last_in_it) begin
-                    cls = CLS_UNDEF;
+                // "Branches and miscellaneous control" group, Table A5-13.
+                // hw2[15]==1 splits the group into the branch space; inside
+                // it hw2[12] picks T4 (B/BL .W) from T3 (B<c>.W).
+                if (ir2[12] == 1'b1) begin
+                    // ---- B / BL .W (T4) ----
+                    // B: ir2[14]==0, BL: ir2[14]==1.  (MSR/MRS/hints/UDF
+                    // share the ir2[15] group but are not decoded yet and
+                    // are absent from phase-5 tests; phase 8 owns them.)
+                    // B/BL .W is UNPREDICTABLE inside a non-last IT slot
+                    // -> UNDEF.
+                    if (in_it && !last_in_it) begin
+                        cls = CLS_UNDEF;
+                    end else if (ir2[14] == 1'b0) begin
+                        d_br_kind   = 3'd1;          // B .W
+                        d_br_target = pc_op + br32_imm;
+                        d_br_taken  = 1'b1;
+                    end else begin
+                        d_br_kind   = 3'd6;          // BL .W (links LR)
+                        d_br_target = pc_op + br32_imm;
+                        d_br_taken  = 1'b1;
+                    end
                 end else if (ir2[14] == 1'b0) begin
-                    d_br_kind   = 3'd1;              // B .W
-                    d_br_target = pc_op + br32_imm;
-                    d_br_taken  = 1'b1;
+                    // ---- B<c>.W (T3) ----
+                    // hw1 = 11110 S cond[3:0] imm6[5:0]; hw2 = 1 0 J1 0 J2
+                    // imm11[10:0].  imm32 = SignExtend(S:J2:J1:imm6:imm11:'0',
+                    // 32).  T3 is conditional in its own right (cond_cur =
+                    // ir[9:6], no IT block needed) but is NOT permitted
+                    // inside an IT block -> UNDEF; cond 111x redirects to
+                    // the UDF/SVC/hints space -> UNDEF here.
+                    if (in_it || ir[9:7] == 3'b111) begin
+                        cls = CLS_UNDEF;
+                    end else begin
+                        d_br_kind   = 3'd1;
+                        d_br_target = pc_op + br3_imm;
+                        d_br_taken  = 1'b1;   // gating via cond_cur = ir[9:6]
+                    end
                 end else begin
-                    d_br_kind   = 3'd6;              // BL .W (links LR)
-                    d_br_target = pc_op + br32_imm;
-                    d_br_taken  = 1'b1;
+                    // hw2[15:12] == 1?10: unallocated in the group -> UNDEF.
+                    cls = CLS_UNDEF;
                 end
             end else if (ir[15:11] == 5'b11110 && ir[9:4] == 6'b100100) begin
                 // MOVW (MOV immediate T3): Rd = ZeroExtend(imm4:i:imm3:imm8).

@@ -977,12 +977,70 @@ register points *past* the stored words, so re-loading them needs the
 old base back (coverage32 [13a] initially read the wrong words and
 failed its own checks; the hardware was correct).
 
+### Conditional branches — `B<c>.W` T3 (phase 5 step 11)
+
+The "Branches and miscellaneous control" group (`ir[15:11]==11110`)
+splits on `ir2[15]==1` into the branch space, where **`ir2[12]`** picks
+the encoding: `1` -> T4 (unconditional B/BL `.W`, step 5), `0` -> T3
+(conditional `B<c>.W`):
+
+```
+hw1 (ir):  11110 S cond[3:0] imm6[5:0]
+hw2 (ir2): 1 0 J1 0 J2 imm11[10:0]        (ir2[12]==0, ir2[15]==1)
+imm32 = SignExtend(S:J2:J1:imm6:imm11:'0', 32)
+```
+
+T3 is **conditional in its own right** (like T1 `B<c>`): the condition
+comes from its own `ir[9:6]` field, never from ITSTATE, so no IT block
+is needed — and, unlike T4, it is **not permitted inside ANY IT
+block** (the spec says "Not permitted in IT block" with no
+last-in-block exemption) -> UNDEF. `cond<3:1> == 111` (i.e. cond
+`1110`/`1111`) redirects via "SEE Related encodings" to the UDF/SVC/
+hints space -> UNDEF here (phase 8 owns it); note gas rewrites
+`bal.w` to the T4 form, so both redirects are only hand-encodable.
+The offset uses the same branch base as every other B form
+(epc+4); the family never writes flags.
+
+Verified bytes (gas 13.2):
+
+| instruction | bytes | note |
+|-------------|-------|------|
+| `bne.w +12`  (hw2 `8006`) | `f040 8006` | S=0, imm11=+6 -> +12 |
+| `ble.w +10`  (hw2 `800a`) | `f340 800a` | S=0 (ble cond=1101) |
+| `bvs.w +8`   (hw2 `8008`) | `f180 8008` | cond=0110 |
+| `bhi.w +6`   (hw2 `8006`) | `f200 8006` | cond=1000 |
+| `bne.w` self-loop (offset 0) | `f47f affe` | S=1, imm11=-2 -> 0... see note |
+| `bne.w -30` backward loop | `f47f affd` | S=1 sign path |
+| `bal.w`     | `f000 b804` | gas emits the T4 form, not T3 |
+
+S self-loop note: `bne.w` to itself encodes imm11 = -2, because the
+offset counts from epc+4 (two halfwords past the branch) while the
+target is the branch itself.
+
+Ground truth (tb_core s65 + coverage32 [14]): NE taken/not-taken
+forward, LT taken vs GE not-taken on identical live flags after
+`cmp 1,2` (N=1, V=0 — same-sign operands cannot overflow), a backward
+`bne.w` loop that exits on Z=1, and HI taken (`cmp 5,3` -> C=1,
+Z=0). movw and the branches themselves never write flags, so P4 sees
+P3's conditions untouched. The cond-111x redirects are guarded by
+tb_core s66c/d via the hand encodings `f380 8002` / `f3c0 8002`
+(the MRS-family hw1 shells); s66a/b guard the IT-block rule (even
+the last slot).
+
+Test-authoring traps found the hard way: `cmp 1,2` yields N=1, V=0,
+so LT is taken and GE is NOT (the first draft of s65 had them
+backwards); and cond `1110` packs as `ir[9:6]=1110` giving hw1
+`0xF380`, not `0xF0E0` — the latter silently decodes as a valid
+`bcc.w` and jumps into undecoded ROM.
+
 ### Still UNDEF in the 32-bit space (later phase-5 steps)
 
 Plain binary immediate ops other than ADDW/SUBW/ADR — SSAT/SSAT16, SBFX, BFI/
-BFC, USAT/USAT16 and the unallocated `ir[8:4]` values — conditional
-`B<c>.W` (T3), MSR/MRS/hints/UDF (the rest of
-the branches-&-misc group). The decoder's `default` arm UNDEFs all of these.
+BFC, USAT/USAT16 and the unallocated `ir[8:4]` values — MSR/MRS/hints/
+UDF (the rest of the branches-&-misc group, including the `1?10`
+unallocated `ir2` values in the `ir2[15]==1` branch space and the
+cond-111x T3 redirect). The decoder's `default` arm UNDEFs all of
+these.
 
 ## Deferred (later phases)
 
@@ -993,6 +1051,7 @@ the branches-&-misc group). The decoder's `default` arm UNDEFs all of these.
   byte/halfword immediate family LDRB/LDRH/STRB/STRH/LDRSB/LDRSH `.W`, the
   load/store indexing forms — (register) offsets and T3 immediate
   post-/pre-indexed, the multiply/divide family MUL/MLA/MLS/UMULL/
-  SMULL/SDIV/UDIV, and the 32-bit LDM/STM family LDM/LDMIA/STM/STMIA/
-  LDMDB/STMDB) and what is still UNDEF.
+  SMULL/SDIV/UDIV, the 32-bit LDM/STM family LDM/LDMIA/STM/STMIA/
+  LDMDB/STMDB, and the conditional branch B<c>.W T3) and what is
+  still UNDEF.
 - Exception model (SVC/BKPT become real exceptions), NVIC, MPU.

@@ -60,14 +60,18 @@
 @                                     rules, push.w/pop.w, the
 @                                     LDM-with-PC branch and flag
 @                                     immunity).
+@   [14] conditional B<c>.W (T3): the own-cond-field rule (NE taken /
+@                                     not taken, LT vs GE on live
+@                                     flags) and a backward bne.w loop.
 @
-@ Only UNCONDITIONAL B/BL .W are decoded among branches, and gas promotes a
-@ far conditional B<cond> to the undecoded B<cond>.W — so every conditional
-@ branch below stays within its +-256 range and targets a trampoline:
-@ blocks [1]-[5] share .Lfailtr, block [6] uses local .L6a/.L6b/.L6c,
-@ block [9] uses .L9ta-.L9tf and block [10] uses .L10ta-.L10te. Each
-@ trampoline hops to fail with a plain 16-bit B (11-bit offset, +-2048).
-@ The far entry jump (b.w .Lmain) is the only other 32-bit branch.
+@ Unconditional B/BL .W (T4) are decoded since step [A]; conditional
+@ B<cond>.W (T3) joined in step [14].  Blocks [1]-[13] predate T3 and
+@ keep the +-256 trampoline pattern for their 16-bit conditional
+@ branches: blocks [1]-[5] share .Lfailtr, block [6] uses local
+@ .L6a/.L6b/.L6c, block [9] uses .L9ta-.L9tf and block [10] uses
+@ .L10ta-.L10te. Each trampoline hops to fail with a plain 16-bit B
+@ (11-bit offset, +-2048).  The far entry jump (b.w .Lmain) is the
+@ only other pre-step-14 32-bit branch.
 @
 @ imm32 = SignExtend(S:I1:I2:imm10:imm11:'0'), S=ir[10], imm10=ir[9:0],
 @ J1=ir2[13], J2=ir2[11], imm11=ir2[10:0], I1=~(J1^S), I2=~(J2^S).
@@ -1133,8 +1137,52 @@ reset:
     beq   .L13tf
     bcc   .L13tf
     bvc   .L13tf
-    b     .L8d
+    b     .L14
 .L13tf:
+    b     fail
+.L14:
+    @ ---- [14] conditional B<c>.W (T3, step 11) ----
+    @ hw1 = 11110 S cond[3:0] imm6[5:0], hw2 = 1 0 J1 0 J2 imm11[10:0];
+    @ imm32 = SignExtend(S:J2:J1:imm6:imm11:'0', 32).  T3 is conditional
+    @ in its own right (its own cond field, no IT block needed) but is
+    @ UNDEF inside ANY IT block; cond 111x redirects to the UDF/SVC/
+    @ hints space.  tb_core s65/s66 cover the flag matrix and the UNDEF
+    @ corners; this block proves the taken/not-taken paths at SoC level.
+    @ 14a: NE forward taken.
+    movs r0, #1
+    movs r1, #2
+    cmp  r0, r1                 @ Z=0 -> NE true
+    bne.w .L14a
+    b     fail                  @ not taken: wrong
+.L14a:
+    @ 14b: NE forward NOT taken (Z=1).
+    movs r0, #5
+    movs r1, #5
+    cmp  r0, r1                 @ Z=1 -> NE false
+    bne.w .L14b
+    b     .L14c                 @ correctly not taken
+.L14b:
+    b     fail                  @ wrongly taken
+.L14c:
+    @ 14c: backward bne.w loop — taken twice, exits on Z=1.
+    movs r2, #3
+.L14d:
+    subs r2, #1
+    bne.w .L14d
+    cmp  r2, #0
+    bne  fail
+    @ 14d: LT taken / GE not taken on the same live flags (cmp 1,2 ->
+    @ N=1, V=0: same-sign operands cannot overflow).  Branches and
+    @ movw never write flags, so the pair sees identical conditions.
+    movs r0, #1
+    movs r1, #2
+    cmp  r0, r1                 @ N=1, V=0 -> LT true, GE false
+    blt.w .L14e
+    b     fail
+.L14e:
+    bge.w .L14f
+    b     .L8d                  @ correctly not taken
+.L14f:
     b     fail
 .L8d:
     @ 8d: LoadWritePC via ldr.w pc (Rt==15): the loaded word carries the
