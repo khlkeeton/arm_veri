@@ -19,7 +19,8 @@
 //   * Stack/multiple: PUSH, POP, STM, LDM (T1 forms).
 //   * Branches: B, B<cond>, CBZ, CBNZ, BX, BLX (reg), MOV/ADD-to-PC;
 //     32-bit unconditional B/BL .W (Phase 5).
-//   * 32-bit Thumb-2 (.W, Phase 5, partial): MOVW/MOVT, LDR (literal) .W, the
+//   * 32-bit Thumb-2 (.W, Phase 5, partial): MOVW/MOVT, LDR (literal) .W,
+//     LDR/STR (immediate) .W (incl. the SP-relative Rn==13 form), the
 //     data-processing (modified immediate) family — AND/BIC/ORR/ORN/EOR/
 //     ADD/ADC/SBC/SUB/RSB with the MOV/MVN/TST/TEQ/CMN/CMP aliases and the
 //     ADD/SUB SP forms — and the data-processing (plain binary immediate)
@@ -1214,6 +1215,11 @@ module arm_core (
         //     Rn==1111 redirects to ADR (Align(PC,4) base)
         //   * LDR (literal) .W — ir[15:11]==11111, ir[10:8]==000, ir[7]=U,
         //     ir[6:4]==101, ir[3:0]==1111; hw2 = Rt imm12
+        //   * LDR/STR (immediate) .W — ir[15:11]==11111, ir[10:8]==000,
+        //     ir[7:4]==1101 (LDR) / 1100 (STR), ir[3:0]==Rn; hw2 = Rt imm12,
+        //     address = Rn + ZeroExtend(imm12) (Rn==13 is the SP-relative
+        //     form; LDR Rn==1111 is the literal form above, STR Rn==1111 is
+        //     UNDEFINED)
         // Every other 32-bit encoding stays UNDEFINED until a later phase
         // (SSAT/SBFX/BFI bit-field ops, LDM/STM, multiply/divide, ...).
         // ====================================================================
@@ -1457,6 +1463,31 @@ module arm_core (
                 d_ls_rt      = {1'b0, ir2[15:12]};
                 d_imm        = ir[7] ? {20'd0, ir2[11:0]}
                                      : (32'd0 - {20'd0, ir2[11:0]});
+            end else if (ir[15:11] == 5'b11111 && ir[10:8] == 3'b000 &&
+                         ir[7:4] == 4'b1101 && ir[3:0] != 4'b1111) begin
+                // LDR (immediate) .W (T3): hw1 = 11111 000 1101 Rn,
+                // hw2 = Rt imm12.  address = Rn + ZeroExtend(imm12).
+                // Rn == 1111 is the literal form (caught by the arm above);
+                // Rn == 1101 is the SP-relative form.  Rt == 15 takes the
+                // LoadWritePC path in S_LDR_W.  (The Rt==PC-in-non-last-IT-
+                // slot UNPREDICTABLE corner is not gated, matching the
+                // 16-bit T1 arm.)
+                cls     = CLS_LDR;
+                rd_a    = ir[3:0];
+                d_imm   = {20'd0, ir2[11:0]};
+                d_ls_rt = ir2[15:12];
+            end else if (ir[15:11] == 5'b11111 && ir[10:8] == 3'b000 &&
+                         ir[7:4] == 4'b1100) begin
+                // STR (immediate) .W (T3): hw1 = 11111 000 1100 Rn,
+                // hw2 = Rt imm12.  address = Rn + ZeroExtend(imm12).
+                // Rn == 1111 is UNDEFINED and Rt == 15 is UNPREDICTABLE ->
+                // both UNDEF halts (file-header convention).
+                cls   = CLS_STR;
+                rd_a  = ir[3:0];
+                rd_c  = ir2[15:12];
+                d_imm = {20'd0, ir2[11:0]};
+                if (ir[3:0] == 4'd15 || ir2[15:12] == 4'd15)
+                    cls = CLS_UNDEF;
             end else begin
                 cls = CLS_UNDEF;
             end

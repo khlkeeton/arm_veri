@@ -25,6 +25,9 @@
 @                                     the SP form and high Rd, plus the
 @                                     32-bit ADR (ADD form forward, SUB form
 @                                     backward) checked against the pool.
+@   [8] LDR/STR (immediate) .W: Rn-base word load/store with imm12 up to
+@                                     4092, the SP-relative (Rn==13) form,
+@                                     and LoadWritePC via ldr.w pc.
 @
 @ Only UNCONDITIONAL B/BL .W are decoded among branches, and gas promotes a
 @ far conditional B<cond> to the undecoded B<cond>.W — so every conditional
@@ -325,6 +328,50 @@ reset:
     b    fail
 .L7end:
 
+    @ ---- [8] LDR/STR (immediate) .W, Table A5-5/T3 ----
+    @ hw1 = 11111 000 1101 Rn (LDR) / 11111 000 1100 Rn (STR), hw2 = Rt
+    @ imm12; address = Rn + ZeroExtend(imm12).  Rn==13 is the SP-relative
+    @ form; LDR Rn==1111 is the literal form (block [5]); STR Rn==1111 is
+    @ UNDEFINED.
+    @ 8a: Rn-base word load/store, imm12 up to 4092 (> the 16-bit limit).
+    movw r0, #0x0800
+    movt r0, #0x2000             @ r0 = 0x20000800
+    movw r1, #0xABCD
+    movt r1, #0x1234             @ r1 = 0x1234ABCD
+    str.w r1, [r0, #0]           @ mem[0x20000800] = 0x1234ABCD
+    ldr.w r2, [r0, #0]           @ read back
+    cmp  r2, r1
+    bne  .L8ta
+    str.w r1, [r0, #4092]        @ imm12 = 0xFFC (> 1020), mem[0x200017FC]
+    ldr.w r3, [r0, #4092]        @ read back
+    cmp  r3, r1
+    bne  .L8ta
+    b    .L8b
+.L8ta:
+    b    fail
+.L8b:
+    @ 8c: SP-relative .W (Rn==13).  sp = 0x20010000 (top of the 64K SRAM),
+    @ so move it down first to keep [sp,#imm12] inside SRAM.
+    subw sp, sp, #0x800          @ sp = 0x2000F800
+    movw r1, #0xABCD
+    movt r1, #0x1234             @ r1 = 0x1234ABCD
+    str.w r1, [sp, #8]           @ store at 0x2000F808
+    ldr.w r2, [sp, #8]           @ load back
+    cmp  r2, r1
+    bne  .L8tc
+    addw sp, sp, #0x800          @ restore sp
+    b    .L8d
+.L8tc:
+    b    fail
+.L8d:
+    @ 8d: LoadWritePC via ldr.w pc (Rt==15): the loaded word carries the
+    @ Thumb bit, so PC redirects to pass — the .W load-to-PC path.
+    movw r0, #0x0800
+    movt r0, #0x2000             @ r0 = 0x20000800
+    ldr.w r1, .Laddr8pass        @ r1 = pass|1 (32-bit literal, far pool)
+    str.w r1, [r0, #0]           @ store it at 0x20000800
+    ldr.w pc, [r0, #0]           @ LoadWritePC: PC = (pass|1)&~1 = pass
+
     b    pass
 
 fail:
@@ -369,3 +416,5 @@ pass:
     .long .L7tgt          @ forward ADR target address
 .Laddr7back:
     .long .L7back         @ backward ADR target address
+.Laddr8pass:
+    .long pass + 1        @ LoadWritePC target for block [8d]

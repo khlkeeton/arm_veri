@@ -141,7 +141,7 @@ destination = {bit7, [2:0]}.
 | LDR (imm) SP    | `10011 Rt imm8` | n=13, addr=SP+ZeroExtend(imm8:'00') |
 | STRH (imm)      | `10000 imm5 Rn Rt` | addr=Rn+ZeroExtend(imm5:'0') |
 | LDRH (imm)      | `10001 imm5 Rn Rt` | addr=Rn+ZeroExtend(imm5:'0') |
-| LDR (literal)   | `01001 Rt[10:8] imm8[7:0]` | addr=Align(epc+4,4)+ZeroExtend(imm8:'00'); range 0..1020 bytes, pool 4-aligned. **Not** imm5 — verified `0x4801`→+4, `0x4803`→+12, `0x4F36`→+216. 32-bit literal form (`0xF8DF` group) is phase 5: core UNDEFs it. |
+| LDR (literal)   | `01001 Rt[10:8] imm8[7:0]` | addr=Align(epc+4,4)+ZeroExtend(imm8:'00'); range 0..1020 bytes, pool 4-aligned. **Not** imm5 — verified `0x4801`→+4, `0x4803`→+12, `0x4F36`→+216. The 32-bit literal form (`0xF8DF` group) is decoded in phase 5 (see "LDR (literal) .W" below). |
 
 **Register-offset forms** (`0101 op`): `bits[15:12]=0101`, `op=bits[11:9]`,
 `Rm=bits[8:6]`, `Rn=bits[5:3]`, `Rt=bits[2:0]`. addr = Rn + Rm (LSL #0).
@@ -258,9 +258,10 @@ sub-class flagged by `ir2[15]=1`), **MOVW/MOVT** (`ir[15:11]=11110`,
 (`ir[15:11]=11110`, `ir[10]=i`, `ir[9:5]` = one of the ten Table A5-10 ops),
 **data processing (plain binary immediate)** (`ir[15:11]=11110`, `ir[9]=1`,
 `ir[8:4]` = 00000 ADDW / 01010 SUBW, with `Rn==1111` redirecting to the 32-bit
-ADR), and **LDR (literal) `.W`** (`ir[15:11]=11111`,
-`ir[10:8]=000`, `ir[7]=U`, `ir[6:4]=101`, `ir[3:0]=1111`). Every other 32-bit
-encoding stays UNDEFINED.
+ADR), **LDR (literal) `.W`** (`ir[15:11]=11111`,
+`ir[10:8]=000`, `ir[7]=U`, `ir[6:4]=101`, `ir[3:0]=1111`), and **LDR/STR
+(immediate) `.W`** (`ir[15:11]=11111`, `ir[10:8]=000`, `ir[7:4]=1101` LDR /
+`1100` STR, `ir[3:0]=Rn`). Every other 32-bit encoding stays UNDEFINED.
 
 ### B .W / BL .W (unconditional, encoding T4)
 
@@ -325,6 +326,44 @@ ir2 (hw2): Rt[3:0] imm12[11:0]      Rt = hw2[15:12]
 halts PCFAULT). Verified bytes: `ldr.w r4, +4` = `f8df 4000`,
 `ldr.w r5, [pc,#-4]` = `f85f 5004`, `ldr.w ip, +6` = `f8df c006`,
 `ldr.w pc, +2` = `f8df f002`.
+
+### LDR/STR (immediate) .W (encoding T3)  (phase 5 step 5)
+
+The 32-bit immediate-offset forms (spec LDR/STR (immediate) T3, §A7.7). Same
+shell as the literal form but with `Rn ≠ 1111` (LDR) or any `Rn` (STR):
+
+```
+ir  (hw1): 11111 000 1101 Rn[3:0]   LDR .W  (ir[7:4]=1101)
+           11111 000 1100 Rn[3:0]   STR .W  (ir[7:4]=1100)
+ir2 (hw2): Rt[3:0] imm12[11:0]      Rt = hw2[15:12]
+address = Rn + ZeroExtend(imm12)    (any value 0..4095, not just multiples
+                                     of 4 — unlike the 16-bit imm5/imm8 forms)
+```
+
+`Rn == 1101` is the SP-relative form (the 16-bit `1001x` SP forms only reach
+±1020 bytes). `Rn == 1111` on LDR is the literal form above (the two encodings
+are bit-identical; the literal arm decodes it first). `Rn == 1111` on STR is
+**UNDEFINED**; `Rt == 15` on STR is UNPREDICTABLE → the core halts UNDEF.
+`Rt == 15` on LDR takes LoadWritePC (bit 0 must be 1 or the core halts
+PCFAULT); the Rt==PC-in-non-last-IT-slot corner is not gated, matching the
+16-bit T1 arm. Verified bytes (gas 13.2, probes 29/30/31):
+
+| instruction | bytes | note |
+|-------------|-------|------|
+| `ldr.w r2, [r0, #1024]` | `f8d0 2400` | imm12=0x400, Rn=0 |
+| `ldr.w r2, [r1, #4]`    | `f8d1 2004` | imm12=4 |
+| `str.w r2, [r1, #8]`    | `f8c1 2008` | STR .W |
+| `ldr.w r4, [r0, #4092]` | `f8d0 4ffc` | imm12=0xFFC (> 1020) |
+| `ldr.w r2, [sp, #16]`   | `f8dd 2010` | SP-relative (Rn=13) |
+| `str.w r2, [sp]`        | `f8cd 2000` | SP-relative, imm12=0 |
+| `ldr.w pc, [r0]`        | `f8d0 f000` | LoadWritePC (Rt=15) |
+| `ldrb.w r0, [r1, #4]`   | `f891 0004` | byte .W — still UNDEF (op 1001) |
+| `strh.w r0, [r1, #4]`   | `f8a1 0004` | halfword .W — still UNDEF (op 1010) |
+| `ldrh.w r0, [r1, #4]`   | `f8b1 0004` | halfword .W — still UNDEF (op 1011) |
+
+gas notes: gas rejects `str.w r15, [...]` ("r15 not allowed here") and
+`str.w r0, [pc, #0]` ("cannot use register index with PC-relative
+addressing") — both UNDEF corners must be hand-encoded in tests.
 
 ### Data processing (modified immediate) — Table A5-10  (phase 5 step 3)
 
@@ -514,15 +553,16 @@ constants (or with the explicit `addw`/`subw` spelling).
 ### Still UNDEF in the 32-bit space (later phase-5 steps)
 
 Plain binary immediate ops other than ADDW/SUBW/ADR — SSAT/SSAT16, SBFX, BFI/
-BFC, USAT/USAT16 and the unallocated `ir[8:4]` values — LDR/STR single &
-SP-relative (`.W`), LDM/STM (`.W`), data-processing (shifted register),
-multiply/divide, conditional `B<c>.W` (T3), MSR/MRS/hints/UDF (the rest of the
-branches-&-misc group). The decoder's `default` arm UNDEFs all of these.
+BFC, USAT/USAT16 and the unallocated `ir[8:4]` values — the byte/halfword .W
+loads/stores (LDRB/STRH/LDRH `.W`, `ir[7:4]=1001/1010/1011`), LDM/STM (`.W`),
+data-processing (shifted register), multiply/divide, conditional `B<c>.W` (T3),
+MSR/MRS/hints/UDF (the rest of the branches-&-misc group). The decoder's
+`default` arm UNDEFs all of these.
 
 ## Deferred (later phases)
 
 - Remaining 32-bit (`.W`) encodings — see "32-bit Thumb-2 encodings" above for
   what phase 5 decoded so far (unconditional B/BL `.W`, MOVW/MOVT, modified
-  immediate, plain binary immediate ADDW/SUBW + 32-bit ADR, LDR literal `.W`)
-  and what is still UNDEF.
+  immediate, plain binary immediate ADDW/SUBW + 32-bit ADR, LDR literal `.W`,
+  LDR/STR immediate `.W`) and what is still UNDEF.
 - Exception model (SVC/BKPT become real exceptions), NVIC, MPU.

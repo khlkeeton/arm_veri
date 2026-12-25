@@ -16,7 +16,7 @@
 //                (hint space executes as NOP, IT-in-IT, B<cond> inside IT,
 //                MOVS-in-IT, ADR T1, CMP T2 UNPREDICTABLE corners, ALU to
 //                PC branches) and the byte-lane steering regression (s13).
-//   Scenarios 20..38: Phase-5 32-bit Thumb-2 — MOVW/MOVT field packing (low
+//   Scenarios 20..42: Phase-5 32-bit Thumb-2 — MOVW/MOVT field packing (low
 //                and high Rd) and their Rd-in-{13,15} UNDEF corners, LDR
 //                (literal) .W forward/backward, the modified-immediate family
 //                (all ten ops with the MOV/MVN/TST/TEQ/CMN/CMP aliases,
@@ -24,8 +24,11 @@
 //                forms, UNDEF register corners and 32-bit-inside-IT slots),
 //                the plain-binary-immediate ADDW/SUBW family (imm12 packing,
 //                SP/high-Rd forms and the no-flags rule) and the 32-bit ADR
-//                (ADD and SUB forms), and the unallocated .W ops staying
-//                UNDEF.
+//                (ADD and SUB forms), the LDR/STR (immediate) .W forms (Rn
+//                base with imm12 up to 4092, SP-relative Rn==13, LoadWritePC
+//                via ldr.w pc and its PCFAULT corner, and the STR Rn/Rt==15
+//                plus unallocated .W UNDEF guards), and the unallocated .W
+//                ops staying UNDEF.
 //
 // The m_req bus-master protocol (single-cycle request pulses, no rvalid
 // without a request) is monitored continuously.
@@ -1026,6 +1029,114 @@ module tb_core;
                          16'hF2AF, 16'h0104, 16'hDF00,
                          16'h0000, 16'h0000, 3, HALT_SVC);
             chk_reg(1, 32'h0000_0008, "s38 adr.w r1,-4 (SUB form)");
+
+            // ---- Phase 5 step 5: LDR/STR (immediate) .W, Table A5-5/T3 ----
+            // hw1 = 11111 000 1101 Rn (LDR) / 11111 000 1100 Rn (STR);
+            // hw2 = Rt imm12; address = Rn + ZeroExtend(imm12).  Rn==13 is
+            // the SP-relative form; LDR Rn==1111 is the literal form (step
+            // 2), STR Rn==1111 and STR Rt==15 are UNDEF.  Rt==15 on LDR
+            // takes LoadWritePC (S_LDR_W), which halts PCFAULT when the
+            // loaded word's bit[0] is 0.
+
+            // s39: LDR/STR .W with an Rn base: imm12 up to 4092 (beyond the
+            //      16-bit 1020-byte limit), plus the store/read-back path.
+            //      Base 0x20000800 comes from a literal pool (ldr r0,[pc,#20]
+            //      at 0x08 -> Align(0x0C,4)+20 = 0x20).
+            clear_sram;
+            u_sram.mem[32'h200] = 32'hDEAD_BEEF;   // 0x20000800
+            u_sram.mem[32'h201] = 32'h1234_5678;   // 0x20000804
+            u_sram.mem[32'h5FF] = 32'hFEED_FACE;   // 0x200017FC (+4092)
+            clear_rom_head;
+            u_rom.mem[0] = 32'h2000_1000;
+            u_rom.mem[1] = 32'h0000_0009;
+            poke_hw(32'h08, 16'h4805);             // ldr r0,[pc,#20]
+            poke_hw(32'h0A, 16'hF8D0); poke_hw(32'h0C, 16'h1000); // ldr.w r1,[r0]
+            poke_hw(32'h0E, 16'hF8D0); poke_hw(32'h10, 16'h2004); // ldr.w r2,[r0,#4]
+            poke_hw(32'h12, 16'hF8C0); poke_hw(32'h14, 16'h2008); // str.w r2,[r0,#8]
+            poke_hw(32'h16, 16'hF8D0); poke_hw(32'h18, 16'h3008); // ldr.w r3,[r0,#8]
+            poke_hw(32'h1A, 16'hF8D0); poke_hw(32'h1C, 16'h4FFC); // ldr.w r4,[r0,#4092]
+            poke_hw(32'h1E, 16'hDF00);             // svc
+            u_rom.mem[8] = 32'h2000_0800;          // literal at 0x20
+            do_reset;
+            run_to_halt(300, ok);
+            check(ok, "s39: no halt within cycle cap");
+            if (ok) begin
+                check(halt_cause === HALT_SVC, "s39: halt cause != SVC");
+                chk_reg(0, 32'h2000_0800, "s39 base via literal");
+                chk_reg(1, 32'hDEAD_BEEF, "s39 ldr.w r1,[r0]");
+                chk_reg(2, 32'h1234_5678, "s39 ldr.w r2,[r0,#4]");
+                chk_reg(3, 32'h1234_5678, "s39 ldr.w r3,[r0,#8] (store back)");
+                chk_reg(4, 32'hFEED_FACE, "s39 ldr.w r4,[r0,#4092]");
+                chk_word(32'h202, 32'h1234_5678, "s39 str.w r2,[r0,#8]");
+            end
+
+            // s40: SP-relative .W (Rn == 13): sp = 0x20001000 (the poked
+            //      initial MSP).  [sp,#1024] = 0x20001400 (word 0x500),
+            //      [sp,#1028] = 0x20001404 (word 0x501).
+            clear_sram;
+            u_sram.mem[32'h500] = 32'hCAFE_BABE;
+            clear_rom_head;
+            u_rom.mem[0] = 32'h2000_1000;
+            u_rom.mem[1] = 32'h0000_0009;
+            poke_hw(32'h08, 16'h2134);             // movs r1,#0x34
+            poke_hw(32'h0A, 16'hF8DD); poke_hw(32'h0C, 16'h0400); // ldr.w r0,[sp,#1024]
+            poke_hw(32'h0E, 16'hF8CD); poke_hw(32'h10, 16'h1404); // str.w r1,[sp,#1028]
+            poke_hw(32'h12, 16'hF8DD); poke_hw(32'h14, 16'h2404); // ldr.w r2,[sp,#1028]
+            poke_hw(32'h16, 16'hDF00);             // svc
+            do_reset;
+            run_to_halt(300, ok);
+            check(ok, "s40: no halt within cycle cap");
+            if (ok) begin
+                check(halt_cause === HALT_SVC, "s40: halt cause != SVC");
+                chk_reg(0, 32'hCAFE_BABE, "s40 ldr.w r0,[sp,#1024]");
+                chk_reg(2, 32'h0000_0034, "s40 ldr.w r2,[sp,#1028] (store back)");
+                chk_word(32'h501, 32'h0000_0034, "s40 str.w r1,[sp,#1028]");
+                chk_word(32'h500, 32'hCAFE_BABE, "s40 [sp,#1024] untouched");
+            end
+
+            // s41: LoadWritePC via ldr.w pc (Rt == 15).  s41a: the loaded
+            //      word (0x11, bit[0]==1) redirects PC to 0x10 — the BKPTs
+            //      at 0x0A/0x0C/0x0E prove the jump happened (executing any
+            //      of them would halt BKPT, not SVC).  s41b: a zero word
+            //      (bit[0]==0) halts PCFAULT.
+            clear_sram;
+            u_sram.mem[32'h400] = 32'h0000_0011;   // 0x20001000 (sp+0)
+            u_sram.mem[32'h401] = 32'h0000_0000;   // 0x20001004 (sp+4)
+            clear_rom_head;
+            u_rom.mem[0] = 32'h2000_1000;
+            u_rom.mem[1] = 32'h0000_0009;
+            poke_hw(32'h08, 16'hF8DD); poke_hw(32'h0A, 16'hF000); // ldr.w pc,[sp]
+            poke_hw(32'h0C, 16'hBE00); poke_hw(32'h0E, 16'hBE00); // (skipped)
+            poke_hw(32'h10, 16'hDF00);             // svc at 0x10
+            do_reset;
+            run_to_halt(300, ok);
+            check(ok, "s41a: no halt within cycle cap");
+            if (ok)
+                check(halt_cause === HALT_SVC, "s41a: halt cause != SVC");
+            clear_rom_head;
+            u_rom.mem[0] = 32'h2000_1000;
+            u_rom.mem[1] = 32'h0000_0009;
+            poke_hw(32'h08, 16'hF8DD); poke_hw(32'h0A, 16'hF004); // ldr.w pc,[sp,#4]
+            do_reset;
+            run_to_halt(300, ok);
+            check(ok, "s41b: no halt within cycle cap");
+            if (ok)
+                check(halt_cause === HALT_PCFAULT, "s41b: halt cause != PCFAULT");
+
+            // s42: UNDEF guards around the new arms: STR Rn==1111 (f8cf),
+            //      STR Rt==1111 (f8c0 f000), and the still-unallocated
+            //      byte/halfword .W ops LDRB (f891), STRH (f8a1), LDRH
+            //      (f8b1) — later phases.
+            run_hw_image("s42a str rn15",   16'hF8CF, 16'h0000, 16'h0000,
+                         16'h0000, 16'h0000, 2, HALT_UNDEF);
+            run_hw_image("s42b str rt15",   16'hF8C0, 16'hF000, 16'h0000,
+                         16'h0000, 16'h0000, 2, HALT_UNDEF);
+            run_hw_image("s42c ldrb.w",     16'hF891, 16'h0004, 16'h0000,
+                         16'h0000, 16'h0000, 2, HALT_UNDEF);
+            run_hw_image("s42d strh.w",     16'hF8A1, 16'h0004, 16'h0000,
+                         16'h0000, 16'h0000, 2, HALT_UNDEF);
+            run_hw_image("s42e ldrh.w",     16'hF8B1, 16'h0004, 16'h0000,
+                         16'h0000, 16'h0000, 2, HALT_UNDEF);
         end
     endtask
 
