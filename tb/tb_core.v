@@ -37,6 +37,14 @@
 //                steering, zero/sign extension, SP-relative and imm12=4095
 //                forms, the PC-relative literal forms with U=0/1, Rt==15
 //                PLD/PLI-as-NOP corners and the remaining UNDEF guards).
+//   Scenarios 55..60: Phase 5 step 8 — the load/store indexing forms: the
+//                32-bit register offsets (Rm LSL #0-3), the T3 unindexed
+//                negative offsets (no writeback), post-indexed (transfer
+//                at the old base) and pre-indexed (transfer at the new
+//                address) forms with base writeback, the PLD (immediate)
+//                NOP corner, the register-form Rt==15 LoadWritePC path and
+//                the step-8 UNDEF guards (unallocated markers, Rm/Rt
+//                corners, wback with Rn==Rt).
 //
 // The m_req bus-master protocol (single-cycle request pulses, no rvalid
 // without a request) is monitored continuously.
@@ -1757,9 +1765,10 @@ module tb_core;
             end
 
             // s54: remaining step-7 UNDEF guards: STRH Rn==1111, the
-            //      Rt==13 load corners, STRB/STRH Rt==13, and the deferred
-            //      neighbour spaces (register-offset LDRSB, T3 negative
-            //      LDRB, T4-space LDRH) staying UNDEF.
+            //      Rt==13 load corners and STRB/STRH Rt==13 (all T2, the
+            //      step-7 space), plus the three unallocated T3 marker
+            //      nibbles: {P,U,W} = 000/010 are UNDEFINED (P==0 && W==0)
+            //      and 110 redirects to LDRBT (out of scope).
             run_hw_image("s54a strh rn15",   16'hF8AF, 16'h0000, 16'h0000,
                          16'h0000, 16'h0000, 2, HALT_UNDEF);
             run_hw_image("s54b ldrh rt13",   16'hF8B1, 16'hD000, 16'h0000,
@@ -1772,12 +1781,243 @@ module tb_core;
                          16'h0000, 16'h0000, 2, HALT_UNDEF);
             run_hw_image("s54f strh rt13",   16'hF8A1, 16'hD000, 16'h0000,
                          16'h0000, 16'h0000, 2, HALT_UNDEF);
-            run_hw_image("s54g ldrsb reg",   16'hF911, 16'h0002, 16'h0000,
+            run_hw_image("s54g puw 000",     16'hF811, 16'h0804, 16'h0000,
                          16'h0000, 16'h0000, 2, HALT_UNDEF);
-            run_hw_image("s54h ldrb neg",    16'hF811, 16'h0C04, 16'h0000,
+            run_hw_image("s54h puw 010",     16'hF811, 16'h0A04, 16'h0000,
                          16'h0000, 16'h0000, 2, HALT_UNDEF);
-            run_hw_image("s54i ldrh puw",    16'hF831, 16'h0C04, 16'h0000,
+            run_hw_image("s54i puw 110",     16'hF811, 16'h0E04, 16'h0000,
                          16'h0000, 16'h0000, 2, HALT_UNDEF);
+
+            // ---- Phase 5 step 8: load/store indexing forms ----
+            // The ir[7]==0 spaces of the 11111 group: the 32-bit
+            // (register) forms (hw2 = Rt 6'b0 imm2 Rm, offset = Rm LSL
+            // #imm2) and the T3 immediate forms (hw2 = Rt 1 P U W imm8:
+            // post-/unindexed/pre-indexed with base writeback).  Every
+            // byte pair below was verified against arm-none-eabi-as
+            // (docs/ENCODINGS.md).
+
+            // s55: register offset with LSL #0-3 — address = Rn + (Rm <<
+            //      imm2); zero/sign extension; SP base.  r0 = 0x20000000,
+            //      r1 = 2, r2 = 0x8899 from movw/movt; the seed word and
+            //      the [sp,r1] byte come from SRAM (mem[0x400] = the SP
+            //      word at 0x20001000, so [sp,#2] reads byte 0x56).
+            clear_sram;
+            clear_rom_head;
+            u_rom.mem[0] = 32'h2000_1000;
+            u_rom.mem[1] = 32'h0000_0009;
+            u_sram.mem[16'h4]   = 32'h1122_3344;   // 0x20000010 (lsl #3 target)
+            u_sram.mem[16'h400] = 32'h1234_5678;   // 0x20001000
+            poke_hw(32'h08, 16'hF240); poke_hw(32'h0A, 16'h0000); // movw r0,#0
+            poke_hw(32'h0C, 16'hF2C2); poke_hw(32'h0E, 16'h0000); // movt r0,#0x2000
+            poke_hw(32'h10, 16'hF240); poke_hw(32'h12, 16'h0102); // movw r1,#2
+            poke_hw(32'h14, 16'hF648); poke_hw(32'h16, 16'h0299); // movw r2,#0x8899
+            poke_hw(32'h18, 16'hF64F); poke_hw(32'h1A, 16'h74FF); // movw r4,#0xffff
+            poke_hw(32'h1C, 16'hF6CF); poke_hw(32'h1E, 16'h74FF); // movt r4,#0xffff
+            poke_hw(32'h20, 16'hF8C0); poke_hw(32'h22, 16'h4000); // str.w r4,[r0]
+            poke_hw(32'h24, 16'hF800); poke_hw(32'h26, 16'h2001); // strb.w r2,[r0,r1]
+            poke_hw(32'h28, 16'hF810); poke_hw(32'h2A, 16'h5001); // ldrb.w r5,[r0,r1]
+            poke_hw(32'h2C, 16'hF910); poke_hw(32'h2E, 16'h6001); // ldrsb.w r6,[r0,r1]
+            poke_hw(32'h30, 16'hF820); poke_hw(32'h32, 16'h2011); // strh.w r2,[r0,r1,lsl #1]
+            poke_hw(32'h34, 16'hF830); poke_hw(32'h36, 16'h7011); // ldrh.w r7,[r0,r1,lsl #1]
+            poke_hw(32'h38, 16'hF930); poke_hw(32'h3A, 16'h8011); // ldrsh.w r8,[r0,r1,lsl #1]
+            poke_hw(32'h3C, 16'hF840); poke_hw(32'h3E, 16'h4021); // str.w r4,[r0,r1,lsl #2]
+            poke_hw(32'h40, 16'hF850); poke_hw(32'h42, 16'h9021); // ldr.w r9,[r0,r1,lsl #2]
+            poke_hw(32'h44, 16'hF800); poke_hw(32'h46, 16'h2031); // strb.w r2,[r0,r1,lsl #3]
+            poke_hw(32'h48, 16'hF81D); poke_hw(32'h4A, 16'hA001); // ldrb.w r10,[sp,r1]
+            poke_hw(32'h4C, 16'hDF00);             // svc at 0x4C
+            do_reset;
+            run_to_halt(300, ok);
+            check(ok, "s55: no halt within cycle cap");
+            if (ok) begin
+                check(halt_cause === HALT_SVC, "s55: halt cause != SVC");
+                chk_reg(5,  32'h0000_0099, "s55 ldrb [r0,r1]");
+                chk_reg(6,  32'hFFFF_FF99, "s55 ldrsb [r0,r1]");
+                chk_reg(7,  32'h0000_8899, "s55 ldrh [r0,r1,lsl #1]");
+                chk_reg(8,  32'hFFFF_8899, "s55 ldrsh [r0,r1,lsl #1]");
+                chk_reg(9,  32'hFFFF_FFFF, "s55 ldr [r0,r1,lsl #2]");
+                chk_reg(10, 32'h0000_0034, "s55 ldrb [sp,r1]");
+                chk_word(0,     32'hFF99_FFFF, "s55 strb lane 1");
+                chk_word(16'h1,  32'h0000_8899, "s55 strh lsl #1");
+                chk_word(16'h2,  32'hFFFF_FFFF, "s55 str lsl #2");
+                chk_word(16'h4,  32'h1122_3399, "s55 strb lsl #3");
+            end
+
+            // s56: T3 unindexed negative offsets — address = Rn - imm8,
+            //      NO writeback (r10 = r0 at the end proves it).  Seeds
+            //      word@0x200007FC = 0x88992211 (bytes 11 22 99 88).
+            clear_sram;
+            clear_rom_head;
+            u_rom.mem[0] = 32'h2000_1000;
+            u_rom.mem[1] = 32'h0000_0009;
+            u_sram.mem[16'h1FF] = 32'h8899_2211;   // 0x200007FC
+            poke_hw(32'h08, 16'hF640); poke_hw(32'h0A, 16'h0000); // movw r0,#0x800
+            poke_hw(32'h0C, 16'hF2C2); poke_hw(32'h0E, 16'h0000); // movt r0,#0x2000
+            poke_hw(32'h10, 16'hF648); poke_hw(32'h12, 16'h0299); // movw r2,#0x8899
+            poke_hw(32'h14, 16'hF64F); poke_hw(32'h16, 16'h74FF); // movw r4,#0xffff
+            poke_hw(32'h18, 16'hF6CF); poke_hw(32'h1A, 16'h74FF); // movt r4,#0xffff
+            poke_hw(32'h1C, 16'hF910); poke_hw(32'h1E, 16'h6C01); // ldrsb.w r6,[r0,#-1]
+            poke_hw(32'h20, 16'hF810); poke_hw(32'h22, 16'h5C01); // ldrb.w r5,[r0,#-1]
+            poke_hw(32'h24, 16'hF930); poke_hw(32'h26, 16'h8C02); // ldrsh.w r8,[r0,#-2]
+            poke_hw(32'h28, 16'hF830); poke_hw(32'h2A, 16'h7C02); // ldrh.w r7,[r0,#-2]
+            poke_hw(32'h2C, 16'hF850); poke_hw(32'h2E, 16'h9CFC); // ldr.w r9,[r0,#-252]
+            poke_hw(32'h30, 16'hF800); poke_hw(32'h32, 16'h2C04); // strb.w r2,[r0,#-4]
+            poke_hw(32'h34, 16'hF820); poke_hw(32'h36, 16'h2C06); // strh.w r2,[r0,#-6]
+            poke_hw(32'h38, 16'hF840); poke_hw(32'h3A, 16'h4CFC); // str.w r4,[r0,#-252]
+            poke_hw(32'h3C, 16'hF820); poke_hw(32'h3E, 16'h2C08); // strh.w r2,[r0,#-8]
+            poke_hw(32'h40, 16'hF800); poke_hw(32'h42, 16'h2C01); // strb.w r2,[r0,#-1]
+            poke_hw(32'h44, 16'hEA4F); poke_hw(32'h46, 16'h0A00); // mov.w r10,r0
+            poke_hw(32'h48, 16'hDF00);             // svc at 0x48
+            do_reset;
+            run_to_halt(300, ok);
+            check(ok, "s56: no halt within cycle cap");
+            if (ok) begin
+                check(halt_cause === HALT_SVC, "s56: halt cause != SVC");
+                chk_reg(5,  32'h0000_0088, "s56 ldrb [r0,#-1]");
+                chk_reg(6,  32'hFFFF_FF88, "s56 ldrsb [r0,#-1]");
+                chk_reg(7,  32'h0000_8899, "s56 ldrh [r0,#-2]");
+                chk_reg(8,  32'hFFFF_8899, "s56 ldrsh [r0,#-2]");
+                chk_reg(9,  32'd0,         "s56 ldr [r0,#-252]");
+                chk_reg(10, 32'h2000_0800, "s56 r0 unchanged (no writeback)");
+                chk_word(16'h1FF, 32'h9999_2299, "s56 strb/strb lanes");
+                chk_word(16'h1FE, 32'h8899_8899, "s56 strh pair");
+                chk_word(16'h1C1, 32'hFFFF_FFFF, "s56 str [r0,#-252]");
+            end
+
+            // s57: T3 post-indexed — the transfer uses the OLD base and Rn
+            //      is updated afterwards.  Tracks r0 through six offsets
+            //      and reads the SP halfword post-indexed.
+            clear_sram;
+            clear_rom_head;
+            u_rom.mem[0] = 32'h2000_1000;
+            u_rom.mem[1] = 32'h0000_0009;
+            u_sram.mem[16'h201] = 32'h1122_8899;   // 0x20000804 (lo half 0x8899)
+            u_sram.mem[16'h400] = 32'h1234_5678;   // 0x20001000
+            poke_hw(32'h08, 16'hF640); poke_hw(32'h0A, 16'h0000); // movw r0,#0x800
+            poke_hw(32'h0C, 16'hF2C2); poke_hw(32'h0E, 16'h0000); // movt r0,#0x2000
+            poke_hw(32'h10, 16'hF648); poke_hw(32'h12, 16'h0299); // movw r2,#0x8899
+            poke_hw(32'h14, 16'hF64F); poke_hw(32'h16, 16'h74FF); // movw r4,#0xffff
+            poke_hw(32'h18, 16'hF6CF); poke_hw(32'h1A, 16'h74FF); // movt r4,#0xffff
+            poke_hw(32'h1C, 16'hF8C0); poke_hw(32'h1E, 16'h4000); // str.w r4,[r0]
+            poke_hw(32'h20, 16'hF800); poke_hw(32'h22, 16'h2B02); // strb.w r2,[r0],#2
+            poke_hw(32'h24, 16'hF810); poke_hw(32'h26, 16'h5B02); // ldrb.w r5,[r0],#2
+            poke_hw(32'h28, 16'hF930); poke_hw(32'h2A, 16'h8904); // ldrsh.w r8,[r0],#-4
+            poke_hw(32'h2C, 16'hF820); poke_hw(32'h2E, 16'h2B04); // strh.w r2,[r0],#4
+            poke_hw(32'h30, 16'hF840); poke_hw(32'h32, 16'h4904); // str.w r4,[r0],#-4
+            poke_hw(32'h34, 16'hF850); poke_hw(32'h36, 16'h9B08); // ldr.w r9,[r0],#8
+            poke_hw(32'h38, 16'hF83D); poke_hw(32'h3A, 16'h7B08); // ldrh.w r7,[sp],#8
+            poke_hw(32'h3C, 16'hEA4F); poke_hw(32'h3E, 16'h0A00); // mov.w r10,r0
+            poke_hw(32'h40, 16'hDF00);             // svc at 0x40
+            do_reset;
+            run_to_halt(300, ok);
+            check(ok, "s57: no halt within cycle cap");
+            if (ok) begin
+                check(halt_cause === HALT_SVC, "s57: halt cause != SVC");
+                chk_reg(5,  32'h0000_00FF, "s57 ldrb [r0],#2");
+                chk_reg(7,  32'h0000_5678, "s57 ldrh [sp],#8");
+                chk_reg(8,  32'hFFFF_8899, "s57 ldrsh [r0],#-4");
+                chk_reg(9,  32'hFFFF_8899, "s57 ldr [r0],#8");
+                chk_reg(10, 32'h2000_0808, "s57 r0 after six post offsets");
+                chk_reg(13, 32'h2000_1008, "s57 sp post-indexed");
+                chk_word(16'h200, 32'hFFFF_8899, "s57 word@0x20000800");
+            end
+
+            // s58: T3 pre-indexed — Rn is updated BEFORE the transfer and
+            //      the transfer uses the NEW address.  Includes the SP
+            //      forms (str [sp,#8]! / ldr [sp,#-8]!).
+            clear_sram;
+            clear_rom_head;
+            u_rom.mem[0] = 32'h2000_1000;
+            u_rom.mem[1] = 32'h0000_0009;
+            u_sram.mem[16'h281] = 32'h1122_8899;   // 0x20000A04
+            u_sram.mem[16'h400] = 32'h1234_5678;   // 0x20001000
+            poke_hw(32'h08, 16'hF640); poke_hw(32'h0A, 16'h2000); // movw r0,#0xA00
+            poke_hw(32'h0C, 16'hF2C2); poke_hw(32'h0E, 16'h0000); // movt r0,#0x2000
+            poke_hw(32'h10, 16'hF648); poke_hw(32'h12, 16'h0299); // movw r2,#0x8899
+            poke_hw(32'h14, 16'hF64F); poke_hw(32'h16, 16'h74FF); // movw r4,#0xffff
+            poke_hw(32'h18, 16'hF6CF); poke_hw(32'h1A, 16'h74FF); // movt r4,#0xffff
+            poke_hw(32'h1C, 16'hF8C0); poke_hw(32'h1E, 16'h4000); // str.w r4,[r0]
+            poke_hw(32'h20, 16'hF800); poke_hw(32'h22, 16'h2F02); // strb.w r2,[r0,#2]!
+            poke_hw(32'h24, 16'hF810); poke_hw(32'h26, 16'h5D01); // ldrb.w r5,[r0,#-1]!
+            poke_hw(32'h28, 16'hF930); poke_hw(32'h2A, 16'h8F03); // ldrsh.w r8,[r0,#3]!
+            poke_hw(32'h2C, 16'hF820); poke_hw(32'h2E, 16'h2F02); // strh.w r2,[r0,#2]!
+            poke_hw(32'h30, 16'hF820); poke_hw(32'h32, 16'h2D06); // strh.w r2,[r0,#-6]!
+            poke_hw(32'h34, 16'hF84D); poke_hw(32'h36, 16'h4F08); // str.w r4,[sp,#8]!
+            poke_hw(32'h38, 16'hF85D); poke_hw(32'h3A, 16'h3D08); // ldr.w r3,[sp,#-8]!
+            poke_hw(32'h3C, 16'hEA4F); poke_hw(32'h3E, 16'h0A00); // mov.w r10,r0
+            poke_hw(32'h40, 16'hDF00);             // svc at 0x40
+            do_reset;
+            run_to_halt(300, ok);
+            check(ok, "s58: no halt within cycle cap");
+            if (ok) begin
+                check(halt_cause === HALT_SVC, "s58: halt cause != SVC");
+                chk_reg(3,  32'h1234_5678, "s58 ldr [sp,#-8]!");
+                chk_reg(5,  32'h0000_00FF, "s58 ldrb [r0,#-1]!");
+                chk_reg(8,  32'hFFFF_8899, "s58 ldrsh [r0,#3]!");
+                chk_reg(10, 32'h2000_0A00, "s58 r0 after five pre offsets");
+                chk_reg(13, 32'h2000_1000, "s58 sp after +8/-8");
+                chk_word(16'h280, 32'hFF99_8899, "s58 word@0x20000A00");
+                chk_word(16'h281, 32'h8899_8899, "s58 word@0x20000A04");
+            end
+
+            // s59: step-8 UNDEF guards: the G=001 unallocated size space,
+            //      register-offset Rm in {13,15}, load Rt==13 / store
+            //      Rt==15 register forms, and wback with Rn==Rt.
+            run_hw_image("s59a g001 sz000",  16'hF901, 16'h0B04, 16'h0000,
+                         16'h0000, 16'h0000, 2, HALT_UNDEF);
+            run_hw_image("s59b rm13",        16'hF811, 16'h000D, 16'h0000,
+                         16'h0000, 16'h0000, 2, HALT_UNDEF);
+            run_hw_image("s59c rm15",        16'hF811, 16'h000F, 16'h0000,
+                         16'h0000, 16'h0000, 2, HALT_UNDEF);
+            run_hw_image("s59d ld rt13",     16'hF811, 16'hD002, 16'h0000,
+                         16'h0000, 16'h0000, 2, HALT_UNDEF);
+            run_hw_image("s59e st rt15",     16'hF881, 16'hF002, 16'h0000,
+                         16'h0000, 16'h0000, 2, HALT_UNDEF);
+            run_hw_image("s59f wb n==t",     16'hF815, 16'h5B04, 16'h0000,
+                         16'h0000, 16'h0000, 2, HALT_UNDEF);
+
+            // s60a: PLD (immediate) redirect — a T3 load with {P,U,W} = 100
+            //       and Rt==15 is the PLD corner: executes as NOP (no bus
+            //       access, no register write).  Rn=1 holds 0 after reset,
+            //       so a wrongly-implemented load would fault on 0xFFFFFFFC
+            //       instead of reaching the SVC below.
+            clear_sram;
+            clear_rom_head;
+            u_rom.mem[0] = 32'h2000_1000;
+            u_rom.mem[1] = 32'h0000_0009;
+            poke_hw(32'h08, 16'hF811); poke_hw(32'h0A, 16'hFC04); // ldrb.w r15,[r1,#-4]
+            poke_hw(32'h0C, 16'hF831); poke_hw(32'h0E, 16'hFC04); // ldrh.w r15,[r1,#-4]
+            poke_hw(32'h10, 16'hF851); poke_hw(32'h12, 16'hFC04); // ldr.w r15,[r1,#-4]
+            poke_hw(32'h14, 16'hF911); poke_hw(32'h16, 16'hFC04); // ldrsb.w r15,[r1,#-4]
+            poke_hw(32'h18, 16'hF931); poke_hw(32'h1A, 16'hFC04); // ldrsh.w r15,[r1,#-4]
+            poke_hw(32'h1C, 16'hDF00);             // svc at 0x1C
+            do_reset;
+            run_to_halt(300, ok);
+            check(ok, "s60a: no halt within cycle cap");
+            if (ok) begin
+                check(halt_cause === HALT_SVC, "s60a: halt cause != SVC");
+                chk_reg(0, 32'd0, "s60a r0 untouched");
+                chk_reg(1, 32'd0, "s60a r1 untouched");
+                chk_reg(15, 32'h0000_001E, "s60a r15 = epc+2 of the svc");
+            end
+
+            // s60b: register-offset load with Rt==15 — the T2 preamble does
+            //      NOT mark t==15 UNPREDICTABLE, so the load takes the
+            //      LoadWritePC path in S_LDR_W: the byte 0x00 at
+            //      0x20000000 has bit[0]==0 -> PCFAULT.
+            clear_sram;
+            clear_rom_head;
+            u_rom.mem[0] = 32'h2000_1000;
+            u_rom.mem[1] = 32'h0000_0009;
+            u_sram.mem[0] = 32'h0000_0000;         // byte@0x20000000 = 0x00
+            poke_hw(32'h08, 16'hF240); poke_hw(32'h0A, 16'h0010); // movw r1,#0
+            poke_hw(32'h0C, 16'hF2C2); poke_hw(32'h0E, 16'h0010); // movt r1,#0x2000
+            poke_hw(32'h10, 16'hF811); poke_hw(32'h12, 16'hF002); // ldrb.w r15,[r1,r2]
+            poke_hw(32'h14, 16'hDF00);             // (unreached)
+            do_reset;
+            run_to_halt(300, ok);
+            check(ok, "s60b: no halt within cycle cap");
+            if (ok)
+                check(halt_cause === HALT_PCFAULT, "s60b: halt cause != PCFAULT");
         end
     endtask
 

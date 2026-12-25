@@ -756,11 +756,95 @@ the label spellings `ldrb.w r3, .Lpl` etc. The odd within-word halfword
 case (an unaligned LDRH/STRH) is existing 16-bit-class behaviour and stays
 out of scope until fault/alignment handling.
 
+### Load/store indexing forms — (register) and T3 immediate  (phase 5 step 8)
+
+The `ir[7]==0` spaces of the same `11111` group (Rn != 1111): the 32-bit
+**(register)** forms and the **T3** immediate forms shared by all eight
+load/store opcodes (STRB/STRH/STR/LDRB/LDRH/LDR/LDRSB/LDRSH):
+
+```
+ir  (hw1): 11111 G 0 size Rn          G = ir[10:8], size = ir[6:4]:
+                                      000 STRB 001 LDRB 010 STRH 011 LDRH
+                                      100 STR   101 LDR   (G=001: 001 LDRSB
+                                      011 LDRSH; the G=001 000/010/110/111
+                                      spaces are unallocated -> UNDEF)
+ir2 (hw2): mode-select from hw2[11]:
+  hw2[11]==0  (register) T2:  Rt 6'b0 imm2[1:0] Rm
+                              addr = Rn + (Rm LSL #imm2),  imm2 = 0-3
+  hw2[11]==1  T3 immediate:   Rt 1 P U W imm8
+                              offset_addr = Rn +/- ZeroExtend(imm8)   (U)
+                              addr        = P ? offset_addr : Rn
+                              wback       = W  (Rn <= offset_addr)
+```
+
+The `{P,U,W}` marker nibble `hw2[11:8]` selects the addressing mode:
+
+| `hw2[11:8]` | mode | semantics |
+|-------------|------|-----------|
+| `1001` / `1011` | post-indexed | transfer at Rn, then Rn +/- imm8 |
+| `1100` | unindexed | address = Rn - imm8, **no** writeback |
+| `1101` / `1111` | pre-indexed | Rn +/- imm8 first, transfer at the new value |
+| `1000` / `1010` | — | UNDEFINED (`P==0 && W==0`) |
+| `1110` | — | LDRBT redirect (unprivileged, out of scope) -> UNDEF |
+
+The spec pseudocode (`if P==0 && W==0 then UNDEFINED`, `wback = (W=='1')`,
+`address = if P then offset_addr else R[n]`) matches the table exactly; gas
+only emits the five legal markers.
+
+**Register corners** (from the T2/T3 preambles):
+
+| form | rule |
+|------|------|
+| (register), `Rm in {13,15}` | UNPREDICTABLE -> UNDEF |
+| (register), load `Rt==13` | UNPREDICTABLE -> UNDEF |
+| (register), store `Rt in {13,15}` | UNPREDICTABLE -> UNDEF |
+| (register), load `Rt==15` | **not** constrained by the preamble — takes the LoadWritePC path in S_LDR_W (s60b: a 0x00 byte faults PCFAULT) |
+| T3, load `Rt==13` | UNPREDICTABLE -> UNDEF |
+| T3, load `Rt==15` + `{P,U,W}==100` | PLD (immediate) redirect -> executes as NOP |
+| T3, load `Rt==15` + other marker | UNPREDICTABLE -> UNDEF |
+| T3, store `Rt in {13,15}` | UNPREDICTABLE -> UNDEF |
+| T3, `wback && Rn==Rt` | UNPREDICTABLE -> UNDEF (gas: "registers may not be the same") |
+
+Rn==13 is the SP-relative form (base = R13 via `ra_data`); Rn==1111 stays
+in the literal/offset spaces above. The writeback target is `rd_a` (= Rn)
+in S_LDR_W/S_STR_W; since the decoder UNDEFs `wback && Rn==Rt`, the
+transfer write and the writeback never collide.
+
+Verified bytes (gas 13.2):
+
+| instruction | bytes | note |
+|-------------|-------|------|
+| `ldrb.w r0, [r1, r2]` | `f811 0002` | (register), LSL #0 |
+| `ldrh.w r0, [r1, r2, lsl #1]` | `f831 0012` | imm2 = 1 |
+| `ldr.w r0, [r1, r2, lsl #3]` | `f851 0032` | imm2 = 3 (max) |
+| `str.w r0, [r1, r2, lsl #2]` | `f841 0022` | store, G=000 size=100 |
+| `ldrb.w r0, [r1, #-4]` | `f811 0c04` | T3 unindexed sub, marker `1100` |
+| `ldrb.w r0, [r1], #4` | `f811 0b04` | T3 post-indexed add, marker `1011` |
+| `ldrb.w r0, [r1], #-4` | `f811 0904` | T3 post-indexed sub, marker `1001` |
+| `ldrb.w r0, [r1, #4]!` | `f811 0f04` | T3 pre-indexed add, marker `1111` |
+| `ldrb.w r0, [r1, #-4]!` | `f811 0d04` | T3 pre-indexed sub, marker `1101` |
+| `ldrsb.w r0, [r1], #-4` | `f911 0904` | G=001 signed byte |
+| `ldrsh.w r0, [r1, r2]` | `f931 0002` | G=001 signed halfword, (register) |
+| `strb.w r0, [r1, #-4]!` | `f801 0d04` | G=000 size=000 store |
+| `ldrb.w r0, [sp, r2]` | `f81d 0002` | Rn=13, (register) |
+| `strh.w r0, [sp, #8]!` | `f82d 0f08` | Rn=13, pre-indexed |
+| `str.w r0, [sp], #-4` | `f84d 0904` | Rn=13, post-indexed sub |
+| `ldrb.w r0, [r1, #-255]` | `f811 0cff` | imm8 minimum |
+| `strb.w r2, [r0, #255]` | `f880 20ff` | gas picks T2 imm12 for positive 255 |
+
+gas rejects `Rm in {13,15}`, `Rt in {13,15}` (load and store), `Rn==Rt`
+with writeback, PC with a register index or writeback, and `LDRH` in the
+G=001 size=010 space; the unallocated `{P,U,W}` markers `1000/1010/1110`
+are guarded in tb_core s54g/h/i. Note the post-indexed transfer uses the
+OLD base while the writeback value is `base +/- imm8` (s57), and the
+pre-indexed transfer uses the NEW value (s58) — coverage32 [11d] pins the
+stack-discipline distinction (push = pre-indexed store, pop = post-indexed
+load).
+
 ### Still UNDEF in the 32-bit space (later phase-5 steps)
 
 Plain binary immediate ops other than ADDW/SUBW/ADR — SSAT/SSAT16, SBFX, BFI/
-BFC, USAT/USAT16 and the unallocated `ir[8:4]` values — the register-offset /
-pre-indexed / T3-negative byte-halfword .W spaces, LDM/STM (`.W`),
+BFC, USAT/USAT16 and the unallocated `ir[8:4]` values — LDM/STM (`.W`),
 multiply/divide, conditional `B<c>.W` (T3), MSR/MRS/hints/UDF (the rest of
 the branches-&-misc group). The decoder's `default` arm UNDEFs all of these.
 
@@ -770,6 +854,7 @@ the branches-&-misc group). The decoder's `default` arm UNDEFs all of these.
   what phase 5 decoded so far (unconditional B/BL `.W`, MOVW/MOVT, modified
   immediate, plain binary immediate ADDW/SUBW + 32-bit ADR, data processing
   (shifted register), LDR literal `.W`, LDR/STR immediate `.W`, the
-  byte/halfword immediate family LDRB/LDRH/STRB/STRH/LDRSB/LDRSH `.W`) and
-  what is still UNDEF.
+  byte/halfword immediate family LDRB/LDRH/STRB/STRH/LDRSB/LDRSH `.W`, and
+  the load/store indexing forms — (register) offsets and T3 immediate
+  post-/pre-indexed) and what is still UNDEF.
 - Exception model (SVC/BKPT become real exceptions), NVIC, MPU.

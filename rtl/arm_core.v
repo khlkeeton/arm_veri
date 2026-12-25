@@ -27,8 +27,10 @@
 //     ADD/ADC/SBC/SUB/RSB with the TST/TEQ/CMP/CMN and MOV/MVN aliases —
 //     the data-processing (modified immediate) family with its aliases and
 //     the ADD/SUB SP forms, and the data-processing (plain binary immediate)
-//     ADDW/SUBW plus the 32-bit ADR; every other 32-bit encoding halts
-//     UNDEFINED until a later step.
+//     ADDW/SUBW plus the 32-bit ADR, and the load/store indexing forms —
+//     the 32-bit (register) offsets (Rm LSL #0-3) and the T3 immediate
+//     post-/pre-indexed and negative-offset forms with base writeback;
+//     every other 32-bit encoding halts UNDEFINED until a later step.
 //   * IT blocks: full ITSTATE semantics; B<cond> uses its own condition field,
 //     every other instruction in a block uses IT[7:4] (CurrentCond(), §A7.3.1).
 //   * Reset: architectural vector fetch — SP from 0x00000000, PC from
@@ -322,6 +324,11 @@ module arm_core (
     reg         d_ls_literal;     // PC-relative literal load
     reg         d_ls_sp;          // SP-relative (base forced to R13)
     reg         d_ls_regoff;      // register offset (op2 = rb_data = Rm)
+    reg  [1:0]  d_ls_rshift;      // 32-bit register form: LSL #0-3 on Rm
+    reg         d_ls_post;        // T3: post-indexed (address = base, the
+                                  //     writeback value is base +/- imm8)
+    reg         d_ls_wb;          // T3: W==1 — write base back after the
+                                  //     transfer (target = Rn = rd_a)
     // ---- branch control ----
     reg  [2:0]  d_br_kind;        // 0 none,1 B/B<cond>,2 CBZ,3 CBNZ,4 BX,5 BLX,
                                   // 6 BL .W (32-bit, links LR)
@@ -409,12 +416,19 @@ module arm_core (
                               (d_res_cls == 3'd6) ? ~mi_imm32 :
                               alu_result;
 
-    // Load/store address: base + offset (register offset uses rb_data = Rm).
+    // Load/store address: base + offset.  The 32-bit register form shifts
+    // Rm left by d_ls_rshift (LSL #0-3); post-indexed T3 accesses the base
+    // itself and writes offset_addr (base +/- imm8) back to Rn.
     wire [31:0] ls_base = d_ls_literal ? pc_aln   :
                           d_ls_sp      ? regs[13] :
                                          ra_data;
-    wire [31:0] ls_off  = d_ls_regoff ? rb_data : d_imm;
-    wire [31:0] ls_addr = ls_base + ls_off;
+    wire [31:0] ls_rm_sh = (d_ls_rshift == 2'd1) ? {rb_data[30:0], 1'b0} :
+                           (d_ls_rshift == 2'd2) ? {rb_data[29:0], 2'b0} :
+                           (d_ls_rshift == 2'd3) ? {rb_data[28:0], 3'b0} :
+                                                   rb_data;
+    wire [31:0] ls_off   = d_ls_regoff ? ls_rm_sh : d_imm;
+    wire [31:0] ls_addr  = ls_base + (d_ls_post ? 32'd0 : ls_off);
+    wire [31:0] ls_wbval = ls_base + ls_off;
 
     // Load data extraction (size/sign from the decoder; address is stable).
     wire [15:0] ld_half = ls_addr[1] ? m_rdata[31:16] : m_rdata[15:0];
@@ -546,6 +560,9 @@ module arm_core (
         d_ls_literal = 1'b0;
         d_ls_sp      = 1'b0;
         d_ls_regoff  = 1'b0;
+        d_ls_rshift  = 2'd0;
+        d_ls_post    = 1'b0;
+        d_ls_wb      = 1'b0;
         d_br_kind    = 3'd0;
         d_br_target  = 32'd0;
         d_br_taken   = 1'b0;
@@ -1263,6 +1280,15 @@ module arm_core (
         //     selects add/sub); stores with Rn==1111 are UNDEFINED.  Rt==15
         //     on a load is PLD/PLI (executes as NOP), Rt==13 on a load and
         //     Rt in {13,15} on a store are UNPREDICTABLE -> UNDEF.
+        //   * load/store indexing forms (step 8) — the ir[7]==0 spaces of
+        //     the same group: the 32-bit (register) forms (hw2 = Rt 6'b0
+        //     imm2 Rm; offset = Rm LSL #imm2, imm2 = 0-3) and the T3
+        //     immediate forms (hw2 = Rt 1 P U W imm8: offset_addr = Rn +/-
+        //     ZeroExtend(imm8), address = P ? offset_addr : Rn, and Rn <=
+        //     offset_addr when W).  Markers {P,U,W} = 001/011 post-indexed,
+        //     100 unindexed subtract, 101/111 pre-indexed; 000/010 are
+        //     UNDEFINED (P==0 && W==0) and 110 redirects to LDRBT (out of
+        //     scope) -> UNDEF.  See docs/ENCODINGS.md.
         // Every other 32-bit encoding stays UNDEFINED until a later phase
         // (SSAT/SBFX/BFI bit-field ops, LDM/STM, multiply/divide, ...).
         // ====================================================================
@@ -1837,6 +1863,97 @@ module arm_core (
                 if (ir[3:0] == 4'd15 || ir2[15:12] == 4'd13 ||
                     ir2[15:12] == 4'd15)
                     cls = CLS_UNDEF;
+            // ---- step 8: T3/T4 indexing forms (ir[7]==0) ----
+            // hw1 = 11111 G 0 {word}{half}{load} Rn (ir[3:0] != 1111; the
+            // Rn==1111 corners are the literal forms above).  The mode comes
+            // from hw2:
+            //   hw2[11]==0: (register) T2 — hw2 = Rt 6'b0 imm2 Rm,
+            //               offset = Rm LSL #imm2 (imm2 = hw2[5:4], 0-3)
+            //   hw2[11]==1: T3 immediate — hw2 = Rt 1 P U W imm8:
+            //               offset_addr = Rn +/- ZeroExtend(imm8) (U),
+            //               address = P ? offset_addr : Rn,
+            //               wback = W (Rn <= offset_addr after the transfer)
+            // Markers {P,U,W}: 001/011 post-indexed, 100 unindexed
+            // subtract, 101/111 pre-indexed; 000/010 are UNDEFINED
+            // (P==0 && W==0) and 110 redirects to LDRBT (unprivileged,
+            // out of scope) -> UNDEF.  gas never emits those markers.
+            end else if (ir[15:11] == 5'b11111 && ir[3:0] != 4'b1111 &&
+                         ir[7] == 1'b0 &&
+                         ((ir[10:8] == 3'b000 &&
+                           ir[6:4] != 3'b110 && ir[6:4] != 3'b111) ||
+                          (ir[10:8] == 3'b001 &&
+                           (ir[6:4] == 3'b001 || ir[6:4] == 3'b011)))) begin
+                case ({ir[10:8], ir[6:4]})
+                6'b000_000: begin cls = CLS_STR; d_ls_size = 2'b10; end // STRB
+                6'b000_001: begin cls = CLS_LDR; d_ls_size = 2'b10; end // LDRB
+                6'b000_010: begin cls = CLS_STR; d_ls_size = 2'b01; end // STRH
+                6'b000_011: begin cls = CLS_LDR; d_ls_size = 2'b01; end // LDRH
+                6'b000_100: begin cls = CLS_STR; d_ls_size = 2'b00; end // STR
+                6'b000_101: begin cls = CLS_LDR; d_ls_size = 2'b00; end // LDR
+                6'b001_001: begin                     // LDRSB
+                    cls = CLS_LDR; d_ls_size = 2'b10; d_ls_sign = 1'b1;
+                end
+                default: begin                        // LDRSH
+                    cls = CLS_LDR; d_ls_size = 2'b01; d_ls_sign = 1'b1;
+                end
+                endcase
+                rd_a = ir[3:0];                        // Rn (base)
+                if (cls == CLS_LDR) d_ls_rt = ir2[15:12];
+                else                rd_c    = ir2[15:12];
+                if (ir2[11] == 1'b0) begin
+                    // (register) T2: Rm = ir2[3:0], LSL #ir2[5:4]
+                    rd_b        = ir2[3:0];
+                    d_ls_regoff = 1'b1;
+                    d_ls_rshift = ir2[5:4];
+                    if (ir2[3:0] == 4'd13 || ir2[3:0] == 4'd15)
+                        cls = CLS_UNDEF;              // m IN {13,15}
+                    else if (cls == CLS_LDR && ir2[15:12] == 4'd13)
+                        cls = CLS_UNDEF;              // t == 13
+                    else if (cls == CLS_STR &&
+                             (ir2[15:12] == 4'd13 || ir2[15:12] == 4'd15))
+                        cls = CLS_UNDEF;              // t IN {13,15}
+                    // (a load with Rt==15 takes the LoadWritePC path in
+                    //  S_LDR_W — the T2 preamble leaves t==15 unconstrained)
+                end else begin
+                    // T3 immediate: P = ir2[10], U = ir2[9], W = ir2[8]
+                    case ({ir2[10], ir2[9], ir2[8]})
+                    3'b001: begin                     // post-indexed, sub
+                        d_ls_post = 1'b1; d_ls_wb = 1'b1;
+                    end
+                    3'b011: begin                     // post-indexed, add
+                        d_ls_post = 1'b1; d_ls_wb = 1'b1;
+                    end
+                    3'b100: begin                     // unindexed, sub
+                        d_ls_wb = 1'b0;
+                    end
+                    3'b101: begin                     // pre-indexed, sub
+                        d_ls_wb = 1'b1;
+                    end
+                    3'b111: begin                     // pre-indexed, add
+                        d_ls_wb = 1'b1;
+                    end
+                    default: cls = CLS_UNDEF;         // 000/010/110
+                    endcase
+                    d_imm = ir2[9] ? {24'd0, ir2[7:0]}
+                                   : (32'd0 - {24'd0, ir2[7:0]});
+                    if (cls == CLS_LDR) begin
+                        if (ir2[15:12] == 4'd13)
+                            cls = CLS_UNDEF;          // t == 13
+                        else if (ir2[15:12] == 4'd15) begin
+                            if ({ir2[10], ir2[9], ir2[8]} == 3'b100) begin
+                                cls   = CLS_ALU;      // PLD (immediate)
+                                d_nop = 1'b1;         // redirect: executes
+                            end else begin            //   as a NOP
+                                cls = CLS_UNDEF;
+                            end
+                        end
+                    end else if (cls == CLS_STR &&
+                                 (ir2[15:12] == 4'd13 ||
+                                  ir2[15:12] == 4'd15))
+                        cls = CLS_UNDEF;              // t IN {13,15}
+                    if (d_ls_wb && ir[3:0] == ir2[15:12])
+                        cls = CLS_UNDEF;              // wback && n == t
+                end
             end else begin
                 cls = CLS_UNDEF;
             end
@@ -2114,6 +2231,11 @@ module arm_core (
                         end
                     end else begin
                         regs[d_ls_rt] <= ld_ext;
+                        // T3/T4 writeback: Rn <= offset_addr.  The decoder
+                        // UNDEFs wback && Rn==Rt, so the two writes never
+                        // target the same register.
+                        if (d_ls_wb)
+                            regs[rd_a] <= ls_wbval;
                         state <= S_FETCH;
                     end
                 end
@@ -2156,6 +2278,10 @@ module arm_core (
                         halt_cause_r <= HALT_BUSERR;
                         state <= S_HALT;
                     end else begin
+                        // T3/T4 writeback: Rn <= offset_addr (post-indexed
+                        // stores write back after the base-address store).
+                        if (d_ls_wb)
+                            regs[rd_a] <= ls_wbval;
                         state <= S_FETCH;
                     end
                 end

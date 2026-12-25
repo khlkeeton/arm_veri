@@ -41,6 +41,13 @@
 @                                     SP-relative and imm12-maximum forms,
 @                                     and the PC-relative literal forms of
 @                                     all four sizes.
+@   [11] load/store indexing forms: the 32-bit register offsets (Rm LSL
+@                                     #0-3 with zero/sign extension), the
+@                                     T3 unindexed negative offsets (no
+@                                     writeback), post-indexed pointer
+@                                     walks, pre-indexed push/pop stacks
+@                                     and the SP-relative / imm8-extreme
+@                                     forms.
 @
 @ Only UNCONDITIONAL B/BL .W are decoded among branches, and gas promotes a
 @ far conditional B<cond> to the undecoded B<cond>.W — so every conditional
@@ -675,8 +682,196 @@ reset:
     movt  r5, #0xFFFF
     cmp   r3, r5
     bne   .L10te
-    b     .L8d
+    b     .L11
 .L10te:
+    b     fail
+.L11:
+    @ ---- [11] Load/store indexing forms (step 8) ----
+    @ The ir[7]==0 spaces of the 11111 group: the 32-bit (register) forms
+    @ (hw2 = Rt 6'b0 imm2 Rm, offset = Rm LSL #imm2) and the T3 immediate
+    @ forms (hw2 = Rt 1 P U W imm8: unindexed / post-indexed / pre-indexed
+    @ with base writeback).  The unallocated markers and the Rn/Rt/Rm
+    @ corners gas rejects; tb_core s54/s59/s60 cover them.
+    @ 11a: register offset with LSL #0-3 — byte/halfword/word stores and
+    @     zero/sign-extend loads at Rn + (Rm << imm2).
+    movw r0, #0x0800
+    movt r0, #0x2000             @ r0 = 0x20000800
+    movw r1, #2                  @ index register
+    movw r2, #0x8899
+    movw r3, #0x4433
+    movt r3, #0x2211             @ r3 = 0x22114433
+    str.w r3, [r0, r1, lsl #2]   @ word@8 <- 0x22114433
+    ldr.w r4, [r0, r1, lsl #2]
+    cmp   r4, r3
+    bne   .L11ta
+    strb.w r2, [r0, r1]          @ byte@2 <- 0x99
+    ldrb.w r4, [r0, r1]
+    movw  r5, #0x99
+    cmp   r4, r5
+    bne   .L11ta
+    ldrsb.w r4, [r0, r1]
+    movw  r5, #0xFF99
+    movt  r5, #0xFFFF
+    cmp   r4, r5
+    bne   .L11ta
+    strh.w r2, [r0, r1, lsl #1]  @ halfword@4 <- 0x8899
+    ldrh.w r4, [r0, r1, lsl #1]
+    movw  r5, #0x8899
+    cmp   r4, r5
+    bne   .L11ta
+    ldrsh.w r4, [r0, r1, lsl #1]
+    movw  r5, #0x8899
+    movt  r5, #0xFFFF
+    cmp   r4, r5
+    bne   .L11ta
+    strb.w r2, [r0, r1, lsl #3]  @ byte@16 <- 0x99
+    ldrb.w r4, [r0, r1, lsl #3]
+    movw  r5, #0x99
+    cmp   r4, r5
+    bne   .L11ta
+    b     .L11b
+.L11ta:
+    b     fail
+.L11b:
+    @ 11b: T3 unindexed negative offsets — address = Rn - imm8, NO
+    @     writeback (r0 is checked against a re-materialized base at the
+    @     end).  The seed word sits at [r0,#-4] so the negative offsets
+    @     read across the word boundary below r0.
+    movw r0, #0x0800
+    movt r0, #0x2000             @ r0 = 0x20000800
+    movw r1, #0x2211
+    movt r1, #0x9933             @ r1 = 0x99332211 (bytes 11 22 33 99)
+    str.w r1, [r0, #-4]          @ seed word@0x200007FC
+    ldrb.w r2, [r0, #-1]         @ byte@-1 = 0x99
+    movw  r3, #0x99
+    cmp   r2, r3
+    bne   .L11tb
+    ldrh.w r2, [r0, #-2]         @ halfword@-2 = 0x9933
+    movw  r3, #0x9933
+    cmp   r2, r3
+    bne   .L11tb
+    ldrsb.w r2, [r0, #-1]
+    movw  r3, #0xFF99
+    movt  r3, #0xFFFF
+    cmp   r2, r3
+    bne   .L11tb
+    ldrsh.w r2, [r0, #-2]        @ 0x9933 is negative
+    movw  r3, #0x9933
+    movt  r3, #0xFFFF
+    cmp   r2, r3
+    bne   .L11tb
+    movw  r5, #0x77
+    strb.w r5, [r0, #-4]         @ byte@-4 <- 0x77
+    ldrb.w r2, [r0, #-4]
+    movw  r3, #0x77
+    cmp   r2, r3
+    bne   .L11tb
+    movw  r5, #0x6655
+    strh.w r5, [r0, #-6]         @ halfword@-6 <- 0x6655
+    ldrh.w r2, [r0, #-6]
+    movw  r3, #0x6655
+    cmp   r2, r3
+    bne   .L11tb
+    movw  r6, #0x0800
+    movt  r6, #0x2000
+    cmp   r0, r6                 @ r0 unchanged: no writeback
+    bne   .L11tb
+    b     .L11c
+.L11tb:
+    b     fail
+.L11c:
+    @ 11c: post-indexed pointer walk — the transfer uses the OLD base and
+    @     Rn is updated afterwards.  Four byte reads step the cursor, then
+    @     a post-indexed subtract steps it back.
+    movw r0, #0x0800
+    movt r0, #0x2000             @ r0 = 0x20000800
+    movw r1, #0x4433
+    movt r1, #0x2211             @ r1 = 0x22114433 (bytes 33 44 11 22)
+    str.w r1, [r0, #0]           @ seed word@0
+    mov   r2, r0                 @ r2 = cursor
+    ldrb.w r3, [r2], #1          @ 0x33
+    movw  r4, #0x33
+    cmp   r3, r4
+    bne   .L11tc
+    ldrb.w r3, [r2], #1          @ 0x44
+    movw  r4, #0x44
+    cmp   r3, r4
+    bne   .L11tc
+    ldrb.w r3, [r2], #1          @ 0x11
+    movw  r4, #0x11
+    cmp   r3, r4
+    bne   .L11tc
+    ldrb.w r3, [r2], #1          @ 0x22
+    movw  r4, #0x22
+    cmp   r3, r4
+    bne   .L11tc
+    movw  r4, #4
+    add   r4, r0, r4
+    cmp   r2, r4                 @ cursor advanced by four
+    bne   .L11tc
+    strb.w r1, [r2], #-2         @ byte@cursor <- 0x33; cursor -= 2
+    movw  r4, #2
+    add   r4, r0, r4
+    cmp   r2, r4
+    bne   .L11tc
+    ldrb.w r3, [r0, #4]          @ the post-indexed store landed at +4
+    movw  r4, #0x33
+    cmp   r3, r4
+    bne   .L11tc
+    b     .L11d
+.L11tc:
+    b     fail
+.L11d:
+    @ 11d: pre-indexed push / post-indexed pop stack discipline — the push
+    @     updates Rn BEFORE the transfer (the transfer uses the NEW
+    @     address); the pop reads the top-of-stack word and then updates
+    @     Rn.  sp starts at 0x20010000 (the top of the 64K SRAM).
+    movw r2, #0xAAAA
+    movt r2, #0xAAAA             @ r2 = 0xAAAAAAAA
+    movw r3, #0x5555
+    movt r3, #0x5555             @ r3 = 0x55555555
+    str.w r2, [sp, #-4]!         @ push r2
+    str.w r3, [sp, #-4]!         @ push r3
+    ldr.w r4, [sp], #4           @ pop -> r4 = r3 (last pushed)
+    cmp   r4, r3
+    bne   .L11td
+    ldr.w r4, [sp], #4           @ pop -> r4 = r2
+    cmp   r4, r2
+    bne   .L11td
+    movw  r4, #0
+    movt  r4, #0x2001
+    cmp   sp, r4                 @ sp restored to 0x20010000
+    bne   .L11td
+    b     .L11e
+.L11td:
+    b     fail
+.L11e:
+    @ 11e: SP-relative T3 forms and the imm8 extremes (255 / -255).
+    subw sp, sp, #0x800          @ sp = 0x2000F800 (keep [sp,#255] in SRAM)
+    movw r0, #0x0800
+    movt r0, #0x2000             @ r0 = 0x20000800
+    movw r2, #0x8899
+    str.w r2, [sp, #0]           @ seed word@sp
+    ldrh.w r3, [sp], #4          @ post-indexed: halfword@sp, sp += 4
+    movw  r4, #0x8899
+    cmp   r3, r4
+    bne   .L11te
+    strh.w r2, [sp, #-2]!        @ pre-indexed sub: sp -= 2, halfword@sp <- 0x8899
+    ldrh.w r3, [sp], #2          @ post-indexed: read the halfword AT sp, sp += 2
+    cmp   r3, r4
+    bne   .L11te
+    strb.w r2, [r0, #255]        @ 0x200008FF <- 0x99 (imm8 = 255)
+    ldrb.w r3, [r0, #255]
+    movw  r4, #0x99
+    cmp   r3, r4
+    bne   .L11te
+    strb.w r2, [r0, #-255]       @ 0x20000702 <- 0x99 (imm8 = -255)
+    ldrb.w r3, [r0, #-255]
+    cmp   r3, r4
+    bne   .L11te
+    addw  sp, sp, #0x7FC         @ restore sp to 0x20010000
+    b     .L8d
+.L11te:
     b     fail
 .L8d:
     @ 8d: LoadWritePC via ldr.w pc (Rt==15): the loaded word carries the
