@@ -16,7 +16,9 @@
 //     SXTB/SXTH/UXTB/UXTH, REV/REV16/REVSH.
 //   * Loads/stores: LDR/STR/LDRH/STRH/LDRB/STRB/LDRSB/LDRSH — immediate,
 //     SP-relative, register-offset and PC-relative (literal) forms.
-//   * Stack/multiple: PUSH, POP, STM, LDM (T1 forms).
+//   * Stack/multiple: PUSH, POP, STM, LDM (T1 forms) and the 32-bit .W
+//     family — LDM/LDMIA, STM/STMIA, LDMDB, STMDB with the PC/LR list
+//     slots and LoadWritePC.
 //   * Branches: B, B<cond>, CBZ, CBNZ, BX, BLX (reg), MOV/ADD-to-PC;
 //     32-bit unconditional B/BL .W (Phase 5).
 //   * 32-bit Thumb-2 (.W, Phase 5, partial): MOVW/MOVT, LDR (literal) .W,
@@ -30,9 +32,10 @@
 //     ADDW/SUBW plus the 32-bit ADR, and the load/store indexing forms —
 //     the 32-bit (register) offsets (Rm LSL #0-3) and the T3 immediate
 //     post-/pre-indexed and negative-offset forms with base writeback,
-//     and the multiply/divide family — MUL (T2 redirect), MLA/MLS,
-//     UMULL/SMULL and SDIV/UDIV; every other 32-bit encoding halts
-//     UNDEFINED until a later step.
+//     the multiply/divide family — MUL (T2 redirect), MLA/MLS,
+//     UMULL/SMULL and SDIV/UDIV — and the 32-bit LDM/STM family
+//     (LDM/LDMIA, STM/STMIA, LDMDB, STMDB, with the PC/LR list slots);
+//     every other 32-bit encoding halts UNDEFINED until a later step.
 //   * IT blocks: full ITSTATE semantics; B<cond> uses its own condition field,
 //     every other instruction in a block uses IT[7:4] (CurrentCond(), §A7.3.1).
 //   * Reset: architectural vector fetch — SP from 0x00000000, PC from
@@ -348,6 +351,8 @@ module arm_core (
     reg         d_bt_store;       // 1: store (PUSH/STM), 0: load (POP/LDM)
     reg  [3:0]  d_bt_base;        // base register index (13 for PUSH/POP)
     reg         d_bt_wb;          // write base back after transfers
+    reg         d_bt_db;          // step 10: 1 = DB (STMDB/LDMDB .W): the
+                                  //   transfers start 4*count below the base
     // ---- misc instruction control ----
     reg         d_it_en;          // IT instruction: load ITSTATE from ir[7:0]
     reg         d_nop;            // NOP hint
@@ -611,6 +616,7 @@ module arm_core (
         d_bt_store   = 1'b0;
         d_bt_base    = 4'd13;
         d_bt_wb      = 1'b0;
+        d_bt_db      = 1'b0;
         d_it_en      = 1'b0;
         d_nop        = 1'b0;
         d_halt_cause = HALT_NONE;
@@ -1329,11 +1335,53 @@ module arm_core (
         //     100 unindexed subtract, 101/111 pre-indexed; 000/010 are
         //     UNDEFINED (P==0 && W==0) and 110 redirects to LDRBT (out of
         //     scope) -> UNDEF.  See docs/ENCODINGS.md.
+        //   * LDM/STM .W (step 10) — ir[15:11]==11101 with ir[10]==0,
+        //     ir[6]==0 and ir[9:7] in {001, 010}: the 32-bit block
+        //     transfers (LDM/LDMIA, STM/STMIA, LDMDB, STMDB).  See the
+        //     arm itself and docs/ENCODINGS.md.
         // Every other 32-bit encoding stays UNDEFINED until a later phase
-        // (SSAT/SBFX/BFI bit-field ops, LDM/STM .W, ...).
+        // (SSAT/SBFX/BFI bit-field ops, ...).
         // ====================================================================
         default: begin
-            if (ir[15:11] == 5'b11101 && ir[10] == 1'b0) begin
+            if (ir[15:11] == 5'b11101 && ir[10] == 1'b0 && ir[6] == 1'b0 &&
+                (ir[9:7] == 3'b001 || ir[9:7] == 3'b010)) begin
+                // ---- step 10: 32-bit LDM/STM family (T2) ----
+                // hw1 = 11101 000 1 0 W L Rn (LDM/STM, IA) or
+                //       11101 001 0 0 W L Rn (LDMDB/STMDB): W = ir[5],
+                //       L = ir[4] (1 LDM, 0 STM), Rn = ir[3:0]; ir[8]
+                //       picks IA (ir[9:7]==001) from DB (==010).
+                // hw2 = P M (0) list[12:0]: P = ir2[15] is the PC slot
+                //       (LDM only), M = ir2[14] is the LR slot, ir2[13]
+                //       is a fixed 0.  IA transfers ascend from Rn and
+                //       write back Rn + 4*count when W; DB transfers
+                //       ascend from Rn - 4*count and write back
+                //       Rn - 4*count when W.  The family never writes
+                //       flags.  UNDEF corners (spec preambles): Rn==15;
+                //       BitCount(registers) < 2; PC && LR in the list
+                //       (LDM); W && base in the list; ir2[13] != 0; PC
+                //       in the list for STM; PC in the list inside a
+                //       non-last IT block.
+                if (ir[3:0] == 4'd15 || ir2[13] || (!ir[4] && ir2[15]))
+                    cls = CLS_UNDEF;
+                else begin
+                    d_bt_mode  = ir[4] ? 2'd3 : 2'd2;   // 3 LDM, 2 STM
+                    d_bt_store = ~ir[4];
+                    d_bt_base  = ir[3:0];
+                    d_bt_db    = ir[8];                 // 001 IA, 010 DB
+                    d_bt_wb    = ir[5];                 // W
+                    d_bt_list  = {ir2[15] & ir[4],      // P slot -> PC (LDM)
+                                  ir2[14],              // M slot -> LR
+                                  1'b0,                 // bit 13 fixed 0
+                                  ir2[12:0]};
+                    if (popcount5(d_bt_list) < 5'd2 ||
+                        (ir[4] && ir2[15] && ir2[14]) ||
+                        (ir[5] && d_bt_list[ir[3:0]]) ||
+                        (ir[4] && ir2[15] && in_it && !last_in_it))
+                        cls = CLS_UNDEF;
+                    else
+                        cls = CLS_BT;
+                end
+            end else if (ir[15:11] == 5'b11101 && ir[10] == 1'b0) begin
                 // ---- data processing (shifted register), Table A5-22 ----
                 // operand1 = Rn, operand2 = Shift(Rm, type, imm3:imm2) through
                 // the ALU shifter.  Alias redirects and the UNPREDICTABLE
@@ -2221,10 +2269,19 @@ module arm_core (
                         regs[13] <= regs[13] + {25'd0, popcount5(d_bt_list), 2'b00};
                     end
                     default: begin
-                        // STM / LDM: base register value, writeback computed
-                        bt_addr   <= regs[d_bt_base];
-                        bt_wb_val <= regs[d_bt_base]
-                                  + {25'd0, popcount5(d_bt_list), 2'b00};
+                        // STM / LDM (T1 and T2): IA transfers start at the
+                        // base value and write back base + 4*count; DB
+                        // (STMDB/LDMDB .W, T2 only) transfers start 4*count
+                        // below the base and write back base - 4*count.
+                        bt_addr   <= d_bt_db
+                                     ? (regs[d_bt_base]
+                                        - {25'd0, popcount5(d_bt_list), 2'b00})
+                                     :  regs[d_bt_base];
+                        bt_wb_val <= d_bt_db
+                                     ? (regs[d_bt_base]
+                                        - {25'd0, popcount5(d_bt_list), 2'b00})
+                                     : (regs[d_bt_base]
+                                        + {25'd0, popcount5(d_bt_list), 2'b00});
                     end
                     endcase
                     state <= S_BT_REQ;

@@ -51,6 +51,12 @@
 //                divisor-zero and overflow corners) and the proof that
 //                none of them writes flags, plus the step-9 UNDEF guards
 //                (d/n/m/a corners, dHi==dLo, unallocated MLA-slot x).
+//   Scenarios 63..64: Phase 5 step 10 — the 32-bit LDM/STM family:
+//                LDM/LDMIA, STM/STMIA, LDMDB, STMDB (IA/DB addressing,
+//                writeback rules, the PC/LR list slots, push.w/pop.w,
+//                the LDM-with-PC branch and flag immunity) plus the
+//                step-10 UNDEF guards (Rn==15, count<2, PC&&LR, W&&base,
+//                the fixed-0 bit, PC-in-STM, PC-in-non-last-IT).
 //
 // The m_req bus-master protocol (single-cycle request pulses, no rvalid
 // without a request) is monitored continuously.
@@ -2146,6 +2152,155 @@ module tb_core;
                          16'h0000, 16'h0000, 2, HALT_UNDEF);
             run_hw_image("s62m mla x010",    16'hFB01, 16'h3022, 16'h0000,
                          16'h0000, 16'h0000, 2, HALT_UNDEF);
+
+            // s63: 32-bit LDM/STM family (step 10).  hw1 = 11101 000 1 0 W
+            //      L Rn (IA) / 11101 001 0 0 W L Rn (DB); hw2 = P M (0)
+            //      list[12:0].  IA transfers ascend from Rn (wb: +4*count),
+            //      DB from Rn-4*count (wb: -4*count).  Results land in the
+            //      SRAM words at 0x20000900+4k (window C) and 0x20000800+4k
+            //      (window A); the pre-seeded 0x880/0x878 windows feed the
+            //      loads.  The last blocks prove the family never writes
+            //      flags and that LDM-with-PC branches (LoadWritePC).
+            clear_sram;
+            clear_rom_head;
+            u_rom.mem[0] = 32'h2000_1000;   // initial MSP
+            u_rom.mem[1] = 32'h0000_0009;   // reset vector -> 0x08 | 1
+            u_sram.mem[16'h220] = 32'hAAAA_AAAA;   // 0x20000880
+            u_sram.mem[16'h221] = 32'hBBBB_BBBB;   // 0x20000884
+            u_sram.mem[16'h21E] = 32'hCCCC_CCCC;   // 0x20000878
+            u_sram.mem[16'h21F] = 32'hDDDD_DDDD;   // 0x2000087C
+            u_sram.mem[16'h320] = 32'h7777_7777;   // 0x20000C80
+            u_sram.mem[16'h321] = 32'h0000_0107;   // 0x20000C84 = 0x106|1
+            poke_hw(32'h08, 16'hF640); poke_hw(32'h0A, 16'h0000); // movw r0,#0x800
+            poke_hw(32'h0C, 16'hF2C2); poke_hw(32'h0E, 16'h0000); // movt r0,#0x2000
+            poke_hw(32'h10, 16'hF640); poke_hw(32'h12, 16'h1700); // movw r7,#0x900
+            poke_hw(32'h14, 16'hF2C2); poke_hw(32'h16, 16'h0700); // movt r7,#0x2000
+            poke_hw(32'h18, 16'hF241); poke_hw(32'h1A, 16'h1111); // movw r1,#0x1111
+            poke_hw(32'h1C, 16'hF2C1); poke_hw(32'h1E, 16'h1111); // movt r1,#0x1111
+            poke_hw(32'h20, 16'hF242); poke_hw(32'h22, 16'h2222); // movw r2,#0x2222
+            poke_hw(32'h24, 16'hF2C2); poke_hw(32'h26, 16'h2222); // movt r2,#0x2222
+            poke_hw(32'h28, 16'hF243); poke_hw(32'h2A, 16'h3333); // movw r3,#0x3333
+            poke_hw(32'h2C, 16'hF2C3); poke_hw(32'h2E, 16'h3333); // movt r3,#0x3333
+            poke_hw(32'h30, 16'hF244); poke_hw(32'h32, 16'h4444); // movw r4,#0x4444
+            poke_hw(32'h34, 16'hF2C4); poke_hw(32'h36, 16'h4444); // movt r4,#0x4444
+            poke_hw(32'h38, 16'hF245); poke_hw(32'h3A, 16'h5555); // movw r5,#0x5555
+            poke_hw(32'h3C, 16'hF2C5); poke_hw(32'h3E, 16'h5555); // movt r5,#0x5555
+            poke_hw(32'h40, 16'hF246); poke_hw(32'h42, 16'h6666); // movw r6,#0x6666
+            poke_hw(32'h44, 16'hF2C6); poke_hw(32'h46, 16'h6666); // movt r6,#0x6666
+            poke_hw(32'h48, 16'hE8A0); poke_hw(32'h4A, 16'h0006); // stmia.w r0!,{r1,r2}
+            poke_hw(32'h4C, 16'hF8C7); poke_hw(32'h4E, 16'h0000); // str.w r0,[r7]
+            poke_hw(32'h50, 16'hE920); poke_hw(32'h52, 16'h0018); // stmdb.w r0!,{r3,r4}
+            poke_hw(32'h54, 16'hF8C7); poke_hw(32'h56, 16'h0004); // str.w r0,[r7,#4]
+            poke_hw(32'h58, 16'hE880); poke_hw(32'h5A, 16'h0060); // stmia.w r0,{r5,r6}
+            poke_hw(32'h5C, 16'hF8C7); poke_hw(32'h5E, 16'h0008); // str.w r0,[r7,#8]
+            poke_hw(32'h60, 16'hE900); poke_hw(32'h62, 16'h0006); // stmdb.w r0,{r1,r2}
+            poke_hw(32'h64, 16'hEA4F); poke_hw(32'h66, 16'h0E03); // mov.w lr,r3
+            poke_hw(32'h68, 16'hE8A0); poke_hw(32'h6A, 16'h4002); // stmia.w r0!,{r1,lr}
+            poke_hw(32'h6C, 16'hF8C7); poke_hw(32'h6E, 16'hE00C); // str.w lr,[r7,#12]
+            poke_hw(32'h70, 16'hF640); poke_hw(32'h72, 16'h0080); // movw r0,#0x880
+            poke_hw(32'h74, 16'hF2C2); poke_hw(32'h76, 16'h0000); // movt r0,#0x2000
+            poke_hw(32'h78, 16'hE8B0); poke_hw(32'h7A, 16'h0060); // ldmia.w r0!,{r5,r6}
+            poke_hw(32'h7C, 16'hF8C7); poke_hw(32'h7E, 16'h0010); // str.w r0,[r7,#16]
+            poke_hw(32'h80, 16'hF8C7); poke_hw(32'h82, 16'h5014); // str.w r5,[r7,#20]
+            poke_hw(32'h84, 16'hF8C7); poke_hw(32'h86, 16'h6018); // str.w r6,[r7,#24]
+            poke_hw(32'h88, 16'hE930); poke_hw(32'h8A, 16'h0060); // ldmdb.w r0!,{r5,r6}
+            poke_hw(32'h8C, 16'hF8C7); poke_hw(32'h8E, 16'h001C); // str.w r0,[r7,#28]
+            poke_hw(32'h90, 16'hE890); poke_hw(32'h92, 16'h0006); // ldmia.w r0,{r1,r2}
+            poke_hw(32'h94, 16'hF8C7); poke_hw(32'h96, 16'h1020); // str.w r1,[r7,#32]
+            poke_hw(32'h98, 16'hE910); poke_hw(32'h9A, 16'h0006); // ldmdb.w r0,{r1,r2}
+            poke_hw(32'h9C, 16'hF8C7); poke_hw(32'h9E, 16'h1024); // str.w r1,[r7,#36]
+            poke_hw(32'hA0, 16'hE92D); poke_hw(32'hA2, 16'h0030); // push.w {r4,r5}
+            poke_hw(32'hA4, 16'hE8BD); poke_hw(32'hA6, 16'h0006); // pop.w {r1,r2}
+            poke_hw(32'hA8, 16'hF8C7); poke_hw(32'hAA, 16'h1028); // str.w r1,[r7,#40]
+            poke_hw(32'hAC, 16'hF8C7); poke_hw(32'hAE, 16'h202C); // str.w r2,[r7,#44]
+            poke_hw(32'hB0, 16'hF240); poke_hw(32'hB2, 16'h0100); // movw r1,#0
+            poke_hw(32'hB4, 16'hF2C8); poke_hw(32'hB6, 16'h0100); // movt r1,#0x8000
+            poke_hw(32'hB8, 16'hF240); poke_hw(32'hBA, 16'h0201); // movw r2,#1
+            poke_hw(32'hBC, 16'hEBB1); poke_hw(32'hBE, 16'h0F02); // cmp.w r1,r2
+            poke_hw(32'hC0, 16'hF640); poke_hw(32'hC2, 16'h4000); // movw r0,#0xC00
+            poke_hw(32'hC4, 16'hF2C2); poke_hw(32'hC6, 16'h0000); // movt r0,#0x2000
+            poke_hw(32'hC8, 16'hE8A0); poke_hw(32'hCA, 16'h0006); // stmia.w r0!,{r1,r2}
+            poke_hw(32'hCC, 16'hE8B0); poke_hw(32'hCE, 16'h0018); // ldmia.w r0!,{r3,r4}
+            poke_hw(32'hD0, 16'hE920); poke_hw(32'hD2, 16'h0018); // stmdb.w r0!,{r3,r4}
+            poke_hw(32'hD4, 16'hE930); poke_hw(32'hD6, 16'h0018); // ldmdb.w r0!,{r3,r4}
+            poke_hw(32'hD8, 16'hD403);             // bmi  (flags intact: not taken)
+            poke_hw(32'hDA, 16'hD002);             // beq
+            poke_hw(32'hDC, 16'hD301);             // bcc
+            poke_hw(32'hDE, 16'hD700);             // bvc
+            poke_hw(32'hE0, 16'hE006);             // b    .L13pc
+            poke_hw(32'hE2, 16'hF64F); poke_hw(32'hE4, 16'h78FF); // movw r8,#0xFFFF
+            poke_hw(32'hE6, 16'hF6CF); poke_hw(32'hE8, 16'h78FF); // movt r8,#0xFFFF
+            poke_hw(32'hEA, 16'hF8C7); poke_hw(32'hEC, 16'h8030); // str.w r8,[r7,#48]
+            poke_hw(32'hEE, 16'hE7FF);             // b    .L13pc
+            poke_hw(32'hF0, 16'hF640); poke_hw(32'hF2, 16'h4080); // movw r0,#0xC80
+            poke_hw(32'hF4, 16'hF2C2); poke_hw(32'hF6, 16'h0000); // movt r0,#0x2000
+            poke_hw(32'hF8, 16'hE8B0); poke_hw(32'hFA, 16'h8002); // ldmia.w r0!,{r1,pc}
+            poke_hw(32'hFC, 16'hF64D); poke_hw(32'hFE, 16'h68AD); // movw r8,#0xDEAD
+            poke_hw(32'h100, 16'hF8C7); poke_hw(32'h102, 16'h8034); // str.w r8,[r7,#52]
+            poke_hw(32'h104, 16'hDF00);             // svc (filler: must not run)
+            poke_hw(32'h106, 16'hF8C7); poke_hw(32'h108, 16'h1038); // str.w r1,[r7,#56]
+            poke_hw(32'h10A, 16'hDF00);             // svc at 0x10A
+            do_reset;
+            run_to_halt(900, ok);
+            check(ok, "s63: no halt within cycle cap");
+            if (ok) begin
+                check(halt_cause === HALT_SVC, "s63: halt cause != SVC");
+                chk_word(16'h240, 32'h2000_0808, "s63 r0 after stmia.w r0!");
+                chk_word(16'h241, 32'h2000_0800, "s63 r0 after stmdb.w r0!");
+                chk_word(16'h242, 32'h2000_0800, "s63 r0 after stmia.w (no wb)");
+                chk_word(16'h243, 32'h3333_3333, "s63 lr stored via M slot");
+                chk_word(16'h244, 32'h2000_0888, "s63 r0 after ldmia.w r0!");
+                chk_word(16'h245, 32'hAAAA_AAAA, "s63 r5 loaded (IA)");
+                chk_word(16'h246, 32'hBBBB_BBBB, "s63 r6 loaded (IA)");
+                chk_word(16'h247, 32'h2000_0880, "s63 r0 after ldmdb.w r0!");
+                chk_word(16'h248, 32'hAAAA_AAAA, "s63 r1 ldmia (no wb)");
+                chk_word(16'h249, 32'hCCCC_CCCC, "s63 r1 ldmdb (no wb)");
+                chk_word(16'h24A, 32'h4444_4444, "s63 pop r1");
+                chk_word(16'h24B, 32'hAAAA_AAAA, "s63 pop r2 (r5 = loaded)");
+                chk_word(16'h24C, 32'h0000_0000, "s63 flags not clobbered");
+                chk_word(16'h24D, 32'h0000_0000, "s63 PC-branch filler skipped");
+                chk_word(16'h24E, 32'h7777_7777, "s63 LDM-with-PC branch landed");
+                chk_word(16'h200, 32'h1111_1111, "s63 word@0x800 final");
+                chk_word(16'h201, 32'h3333_3333, "s63 word@0x804 final (lr)");
+                chk_word(16'h1FE, 32'h1111_1111, "s63 word@0x7F8 (stmdb no wb)");
+                chk_word(16'h1FF, 32'h2222_2222, "s63 word@0x7FC (stmdb no wb)");
+                chk_word(16'h3FE, 32'h4444_4444, "s63 word@0xFF8 (push r4)");
+                chk_word(16'h3FF, 32'hAAAA_AAAA, "s63 word@0xFFC (push r5)");
+                check(u_core.n_flag === 1'b0, "s63 N unchanged");
+                check(u_core.z_flag === 1'b0, "s63 Z unchanged");
+                check(u_core.c_flag === 1'b1, "s63 C unchanged");
+                check(u_core.v_flag === 1'b1, "s63 V unchanged");
+            end
+
+            // s64: step-10 UNDEF guards — hand-encoded because gas rejects
+            //      or rewrites most of them (single-register lists become
+            //      LDR/STR, SP is not allowed in a list, PC is not allowed
+            //      in STM, Rn==15 is never emitted).
+            run_hw_image("s64a ldm n15",      16'hE8BF, 16'h0003, 16'h0000,
+                         16'h0000, 16'h0000, 2, HALT_UNDEF);
+            run_hw_image("s64b ldm 1-reg",    16'hE8B0, 16'h0002, 16'h0000,
+                         16'h0000, 16'h0000, 2, HALT_UNDEF);
+            run_hw_image("s64c stm empty",    16'hE880, 16'h0000, 16'h0000,
+                         16'h0000, 16'h0000, 2, HALT_UNDEF);
+            run_hw_image("s64d pc+lr",        16'hE8B0, 16'hC000, 16'h0000,
+                         16'h0000, 16'h0000, 2, HALT_UNDEF);
+            run_hw_image("s64e w+base",       16'hE8A0, 16'h0003, 16'h0000,
+                         16'h0000, 16'h0000, 2, HALT_UNDEF);
+            run_hw_image("s64f bit13",        16'hE880, 16'h2003, 16'h0000,
+                         16'h0000, 16'h0000, 2, HALT_UNDEF);
+            run_hw_image("s64g stm+pc",       16'hE880, 16'h8003, 16'h0000,
+                         16'h0000, 16'h0000, 2, HALT_UNDEF);
+            run_hw_image("s64h ldmd b n15",   16'hE93F, 16'h0003, 16'h0000,
+                         16'h0000, 16'h0000, 2, HALT_UNDEF);
+            run_hw_image("s64i stmdb 1-reg",  16'hE920, 16'h0002, 16'h0000,
+                         16'h0000, 16'h0000, 2, HALT_UNDEF);
+            run_hw_image("s64j stmdb w+b",    16'hE920, 16'h0003, 16'h0000,
+                         16'h0000, 16'h0000, 2, HALT_UNDEF);
+            // s64k: PC in the list inside a non-last IT block.  movs r0,#0
+            //       sets Z=1 so the "it eq" slots execute; the 32-bit LDM
+            //       is slot 1 of 2 (not last) -> UNDEF.
+            run_hw_image("s64k ldm pc in IT", 16'h2000, 16'hBF0C, 16'hE8B0,
+                         16'h8002, 16'h0000, 4, HALT_UNDEF);
         end
     endtask
 

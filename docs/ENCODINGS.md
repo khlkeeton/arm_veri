@@ -915,11 +915,73 @@ gas additionally rejects `muls`, `mlas`, `umullt`/`smullt`, `ldmda` and
 any family operand in `{13,15}` — the corner rules above are therefore
 only enforced by the hardware (s62).
 
+### 32-bit LDM/STM family — `11101 0 ? ? ? 0 W L Rn`  (phase 5 step 10)
+
+The `.W` block transfers live in the same `11101` hw1 group as the
+shifted-register data processing, disambiguated by `ir[6]==0` and
+`ir[9:7]` (the shifted-register ops all have `ir[9]==1`, so the two
+spaces never overlap):
+
+```
+ir  (hw1): 11101 0 ir9 ir8 ir7 0 W L Rn
+            ir[9:7]==001 -> IA  (LDM/LDMIA, STM/STMIA)
+            ir[9:7]==010 -> DB  (LDMDB, STMDB)
+            W = ir[5]: write back the base;  L = ir[4]: 1 LDM, 0 STM
+ir2 (hw2): P M (0) register_list[12:0]
+            P = ir2[15] is the PC slot (LDM only), M = ir2[14] is the
+            LR slot, ir2[13] is a fixed 0, ir2[12:0] select R0-R12.
+```
+
+Addressing (spec Operation blocks): **IA** transfers ascend from `Rn`
+and write back `Rn + 4*BitCount` when W; **DB** transfers ascend from
+`Rn - 4*BitCount` and write back `Rn - 4*BitCount` when W. The PC slot
+loads last (highest index) and goes through LoadWritePC — bit[0]==0 is
+a UsageFault-class halt here (HALT_PCFAULT), matching the T1 POP path.
+The family never writes flags.
+
+**UNDEF corners** (every preamble rule; gas rejects or rewrites all of
+them, so tb_core s64 hand-encodes each): `Rn==15`; `BitCount(registers)
+< 2`; PC **and** LR both in an LDM list; `W && base in the list`;
+`ir2[13] != 0`; PC in the list for STM; PC in the list inside a
+non-last IT block. gas additionally refuses SP in any list, single-
+register lists (it rewrites those to LDR/STR) and `ldmia sp!,{pc}`
+(optimized to `ldr.w pc,[sp],#4`).
+
+Verified bytes (gas 13.2):
+
+| instruction | bytes | note |
+|-------------|-------|------|
+| `stmia.w r0!, {r1, r2}` | `e8a0 0006` | IA, W, STM |
+| `stmdb.w r0!, {r1, r2}` | `e920 0006` | DB, W, STM |
+| `ldmia.w r0!, {r1, r2}` | `e8b0 0006` | IA, W, LDM |
+| `ldmdb.w r0!, {r1, r2}` | `e930 0006` | DB, W, LDM |
+| `stmia.w r0, {r1, r2}`  | `e880 0006` | W=0 |
+| `ldmia.w r3, {r4, r5}`  | `e893 0030` | IA, W=0, general base |
+| `ldmia.w r0!, {r1, lr}` | `e8a0 4002` | M slot (LR) |
+| `ldmia.w r0!, {r1, pc}` | `e8b0 8002` | P slot (PC) |
+| `pop.w {r4, r5, pc}`    | `e8bd 8030` | = `ldmia.w sp!, {r4,r5,pc}` |
+| `push.w {r4, r5}`       | `e92d 0030` | = `stmdb.w sp!, {r4,r5}` |
+| `ldmia.w r0!, {r8, r12, r14}` | `e8b0 5100` | high regs + LR |
+
+Ground truth (tb_core s63 + coverage32 [13]): IA stores ascend from the
+base with `+4*count` writeback; DB stores land *below* the base with
+`-4*count` writeback; W=0 leaves the base untouched in every form;
+`push.w`/`pop.w` round-trip through SP; `ldmia` with PC in the list
+branches through the loaded word (LoadWritePC) and the writeback still
+happens; and after `cmp` + four family instructions `bmi/beq/bcc/bvc`
+all stay not-taken (flags never written).
+
+Test-authoring trap found the hard way: an `ldmia` base is the address
+the transfers *start* at — after a writeback `stmia r0!, {...}` the
+register points *past* the stored words, so re-loading them needs the
+old base back (coverage32 [13a] initially read the wrong words and
+failed its own checks; the hardware was correct).
+
 ### Still UNDEF in the 32-bit space (later phase-5 steps)
 
 Plain binary immediate ops other than ADDW/SUBW/ADR — SSAT/SSAT16, SBFX, BFI/
-BFC, USAT/USAT16 and the unallocated `ir[8:4]` values — LDM/STM (`.W`),
-conditional `B<c>.W` (T3), MSR/MRS/hints/UDF (the rest of
+BFC, USAT/USAT16 and the unallocated `ir[8:4]` values — conditional
+`B<c>.W` (T3), MSR/MRS/hints/UDF (the rest of
 the branches-&-misc group). The decoder's `default` arm UNDEFs all of these.
 
 ## Deferred (later phases)
@@ -930,6 +992,7 @@ the branches-&-misc group). The decoder's `default` arm UNDEFs all of these.
   (shifted register), LDR literal `.W`, LDR/STR immediate `.W`, the
   byte/halfword immediate family LDRB/LDRH/STRB/STRH/LDRSB/LDRSH `.W`, the
   load/store indexing forms — (register) offsets and T3 immediate
-  post-/pre-indexed — and the multiply/divide family MUL/MLA/MLS/UMULL/
-  SMULL/SDIV/UDIV) and what is still UNDEF.
+  post-/pre-indexed, the multiply/divide family MUL/MLA/MLS/UMULL/
+  SMULL/SDIV/UDIV, and the 32-bit LDM/STM family LDM/LDMIA/STM/STMIA/
+  LDMDB/STMDB) and what is still UNDEF.
 - Exception model (SVC/BKPT become real exceptions), NVIC, MPU.

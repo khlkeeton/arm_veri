@@ -55,6 +55,11 @@
 @                                     toward zero, divisor-zero and
 @                                     overflow corners) and the proof
 @                                     that none of them writes flags.
+@   [13] 32-bit LDM/STM family: LDM/LDMIA, STM/STMIA, LDMDB, STMDB
+@                                     (IA/DB addressing, writeback
+@                                     rules, push.w/pop.w, the
+@                                     LDM-with-PC branch and flag
+@                                     immunity).
 @
 @ Only UNCONDITIONAL B/BL .W are decoded among branches, and gas promotes a
 @ far conditional B<cond> to the undecoded B<cond>.W — so every conditional
@@ -1011,8 +1016,125 @@ reset:
     beq   .L12tg
     bcc   .L12tg
     bvc   .L12tg
-    b     .L8d
+    b     .L13
 .L12tg:
+    b     fail
+.L13:
+    @ ---- [13] 32-bit LDM/STM family (step 10) ----
+    @ hw1 = 11101 000 1 0 W L Rn (LDM/STM, IA) / 11101 001 0 0 W L Rn
+    @ (LDMDB/STMDB); hw2 = P M (0) list[12:0] with the PC/LR slots.
+    @ IA transfers ascend from Rn (writeback +4*count), DB from
+    @ Rn-4*count (writeback -4*count).  The UNDEF corners (Rn==15,
+    @ count<2, PC&&LR, W&&base, the fixed-0 bit, PC-in-STM,
+    @ PC-in-non-last-IT) are gas-rejected or rewritten; tb_core s64
+    @ guards them.
+    @ 13a: STMIA/LDMIA with writeback and a general base.
+    movw r0, #0x0800
+    movt r0, #0x2000             @ r0 = 0x20000800 (scratch)
+    movw r1, #0x1234
+    movt r1, #0x5678             @ r1 = 0x56781234
+    movw r2, #0x9ABC
+    movt r2, #0xDEFF             @ r2 = 0xDEFF9ABC
+    stmia.w r0!, {r1, r2}        @ mem[800]=r1, mem[804]=r2, r0=808
+    movw r3, #0x0808
+    movt r3, #0x2000
+    cmp   r0, r3                 @ writeback: r0 = 0x808
+    bne   .L13ta
+    movw  r3, #0x0800            @ base = where the stores landed
+    movt  r3, #0x2000
+    ldmia.w r3, {r4, r5}         @ W=0: r4=mem[800], r5=mem[804]
+    movw  r6, #0x0800
+    movt  r6, #0x2000
+    cmp   r3, r6                 @ W=0: the base r3 is unchanged
+    bne   .L13ta
+    cmp   r4, r1
+    bne   .L13ta
+    cmp   r5, r2
+    bne   .L13ta
+    b     .L13b
+.L13ta:
+    b     fail
+.L13b:
+    @ 13b: STMDB/LDMDB — transfers below the base, writeback down.
+    movw r0, #0x0810
+    movt r0, #0x2000             @ r0 = 0x20000810
+    stmdb.w r0!, {r1, r2}        @ mem[808]=r1, mem[80C]=r2, r0=808
+    movw r3, #0x0808
+    movt r3, #0x2000
+    cmp   r0, r3
+    bne   .L13tb
+    movw  r0, #0x0810
+    movt  r0, #0x2000
+    ldmdb.w r0!, {r4, r5}        @ reads mem[808]/mem[80C], r0=808
+    cmp   r4, r1
+    bne   .L13tb
+    cmp   r5, r2
+    bne   .L13tb
+    movw  r3, #0x0808
+    movt  r3, #0x2000
+    cmp   r0, r3
+    bne   .L13tb
+    b     .L13c
+.L13tb:
+    b     fail
+.L13c:
+    @ 13c: push.w / pop.w round-trip through SP (0x20010000).
+    push.w {r4, r5}              @ mem[FFF8]=r4, mem[FFFC]=r5, sp-=8
+    pop.w {r6, r7}               @ r6=old r4, r7=old r5, sp restored
+    cmp   r6, r4
+    bne   .L13tc
+    cmp   r7, r5
+    bne   .L13tc
+    movw  r0, #0xFFF8
+    movt  r0, #0x2000
+    ldr   r1, [r0]               @ the pushed r4 word
+    cmp   r1, r4
+    bne   .L13tc
+    b     .L13d
+.L13tc:
+    b     fail
+.L13d:
+    @ 13d: LDM with PC in the list — LoadWritePC branches through the
+    @ loaded word (the filler below must NOT execute).
+    movw  r2, #0x3333
+    movt  r2, #0x3333
+    movw  r0, #0x0820
+    movt  r0, #0x2000
+    str   r2, [r0]               @ mem[820] = 0x33333333 (the r2 slot)
+    adr   r8, .L13td
+    add.w r8, r8, #1             @ Thumb bit
+    str   r8, [r0, #4]           @ mem[824] = target|1 (the PC slot)
+    ldmia.w r0!, {r2, pc}        @ r2=mem[820], pc=mem[824] -> branch
+    movw  r8, #0xDEAD
+    movt  r8, #0xDEAD
+    b     fail                   @ filler: reached only if the branch failed
+.L13td:
+    movw  r9, #0x3333
+    movt  r9, #0x3333
+    cmp   r2, r9
+    bne   .L13te
+    b     .L13e
+.L13te:
+    b     fail
+.L13e:
+    @ 13e: the family never writes flags — cmp sets N=0 Z=0 C=1 V=1,
+    @ four family instructions run, and bmi/beq/bcc/bvc stay not-taken.
+    movw  r1, #0
+    movt  r1, #0x8000            @ r1 = 0x80000000
+    movw  r2, #1
+    cmp.w r1, r2                 @ N=0 Z=0 C=1 V=1
+    movw  r0, #0x0830
+    movt  r0, #0x2000
+    stmia.w r0!, {r1, r2}
+    ldmia.w r0!, {r3, r4}
+    stmdb.w r0!, {r3, r4}
+    ldmdb.w r0!, {r3, r4}
+    bmi   .L13tf
+    beq   .L13tf
+    bcc   .L13tf
+    bvc   .L13tf
+    b     .L8d
+.L13tf:
     b     fail
 .L8d:
     @ 8d: LoadWritePC via ldr.w pc (Rt==15): the loaded word carries the
