@@ -35,14 +35,20 @@
 @                                     the TST/TEQ/CMP/CMN aliases, the
 @                                     MOV/MVN shells and the ADD/SUB SP
 @                                     forms with an SP read-back.
+@   [10] byte/halfword immediate .W: LDRB/LDRH/STRB/STRH .W (byte-lane and
+@                                     halfword steering, zero extension),
+@                                     LDRSB/LDRSH .W (sign extension), the
+@                                     SP-relative and imm12-maximum forms,
+@                                     and the PC-relative literal forms of
+@                                     all four sizes.
 @
 @ Only UNCONDITIONAL B/BL .W are decoded among branches, and gas promotes a
 @ far conditional B<cond> to the undecoded B<cond>.W — so every conditional
 @ branch below stays within its +-256 range and targets a trampoline:
-@ blocks [1]-[5] share .Lfailtr, block [6] uses local .L6a/.L6b/.L6c and
-@ block [9] uses .L9ta-.L9tf. Each trampoline hops to fail with a plain
-@ 16-bit B (11-bit offset, +-2048). The far entry jump (b.w .Lmain) is the
-@ only other 32-bit branch.
+@ blocks [1]-[5] share .Lfailtr, block [6] uses local .L6a/.L6b/.L6c,
+@ block [9] uses .L9ta-.L9tf and block [10] uses .L10ta-.L10te. Each
+@ trampoline hops to fail with a plain 16-bit B (11-bit offset, +-2048).
+@ The far entry jump (b.w .Lmain) is the only other 32-bit branch.
 @
 @ imm32 = SignExtend(S:I1:I2:imm10:imm11:'0'), S=ir[10], imm10=ir[9:0],
 @ J1=ir2[13], J2=ir2[11], imm11=ir2[10:0], I1=~(J1^S), I2=~(J2^S).
@@ -533,9 +539,145 @@ reset:
     mov.w  r3, sp              @ r3 = sp
     cmp    r0, r3
     bne    .L9tf
-    b      .L8d
+    b      .L10
 .L9tf:
     b      fail
+.L10:
+    @ ---- [10] Byte/halfword immediate .W family (step 7), T2 forms ----
+    @ LDRB/LDRH/STRB/STRH .W (hw1 = 11111 000 1001/1011/1000/1010 Rn) and
+    @ LDRSB/LDRSH .W (hw1 = 11111 001 1001/1011 Rn); hw2 = Rt imm12;
+    @ address = Rn + ZeroExtend(imm12) — negative offsets use the separate
+    @ T3 encoding and are not generated here.  The Rt==13/15 load corners
+    @ (UNPREDICTABLE/PLD) and the store Rn==15 (UNDEFINED) corners gas
+    @ rejects; tb_core s42/s53/s54 cover them.
+    @ 10a: STRB/LDRB all four byte lanes — lane steering must leave the
+    @     other lanes untouched; loads zero-extend a 0x88 byte.
+    movw r0, #0x0800
+    movt r0, #0x2000             @ r0 = 0x20000800
+    movw r1, #0xFFFF
+    movt r1, #0xFFFF             @ r1 = 0xFFFFFFFF
+    str.w r1, [r0, #0]           @ seed mem[0x20000800] = 0xFFFFFFFF
+    movw r2, #0x88
+    strb.w r2, [r0, #0]          @ byte 0 <- 0x88
+    strb.w r2, [r0, #1]          @ byte 1 <- 0x88
+    strb.w r2, [r0, #2]          @ byte 2 <- 0x88
+    strb.w r2, [r0, #3]          @ byte 3 <- 0x88
+    ldrb.w r3, [r0, #0]
+    cmp   r3, #0x88
+    bne   .L10ta
+    ldrb.w r3, [r0, #1]
+    cmp   r3, #0x88
+    bne   .L10ta
+    ldrb.w r3, [r0, #2]
+    cmp   r3, #0x88
+    bne   .L10ta
+    ldrb.w r3, [r0, #3]
+    cmp   r3, #0x88
+    bne   .L10ta
+    ldr.w r4, [r0, #0]           @ whole word: all four lanes 0x88
+    movw  r5, #0x8888
+    movt  r5, #0x8888
+    cmp   r4, r5
+    bne   .L10ta
+    b     .L10b
+.L10ta:
+    b     fail
+.L10b:
+    @ 10b: STRH/LDRH both aligned halfwords — the other halfword untouched;
+    @     loads zero-extend.
+    str.w r1, [r0, #4]           @ seed mem[0x20000804] = 0xFFFFFFFF
+    movw  r2, #0x8899
+    movt  r2, #0x1122            @ r2 = 0x11228899
+    strh.w r2, [r0, #4]          @ halfword@4 <- 0x8899
+    strh.w r2, [r0, #6]          @ halfword@6 <- 0x8899
+    ldrh.w r3, [r0, #4]
+    movw  r5, #0x8899
+    cmp   r3, r5
+    bne   .L10tb
+    ldrh.w r3, [r0, #6]
+    movw  r5, #0x8899
+    cmp   r3, r5
+    bne   .L10tb
+    ldr.w r4, [r0, #4]           @ whole word: both halfwords 0x8899
+    movw  r5, #0x8899
+    movt  r5, #0x8899
+    cmp   r4, r5
+    bne   .L10tb
+    b     .L10c
+.L10tb:
+    b     fail
+.L10c:
+    @ 10c: LDRSB/LDRSH sign extension (0x99 -> 0xFFFFFF99, 0x8899 ->
+    @     0xFFFF8899) from an Rn base.
+    strb.w r2, [r0, #8]          @ byte@8 <- 0x99
+    strh.w r2, [r0, #10]         @ halfword@10 <- 0x8899
+    ldrsb.w r3, [r0, #8]
+    movw  r5, #0xFF99
+    movt  r5, #0xFFFF
+    cmp   r3, r5
+    bne   .L10tc
+    ldrsh.w r3, [r0, #10]
+    movw  r5, #0x8899
+    movt  r5, #0xFFFF
+    cmp   r3, r5
+    bne   .L10tc
+    b     .L10d
+.L10tc:
+    b     fail
+.L10d:
+    @ 10d: SP-relative (Rn==13) and the imm12 maxima (4095 byte / 4094
+    @     halfword).  sp = 0x20010000; move it down to keep [sp,#imm]
+    @     inside the 64K SRAM (block [8c] pattern).
+    subw  sp, sp, #0x800         @ sp = 0x2000F800
+    strb.w r2, [sp, #8]          @ 0x2000F808 <- 0x99
+    ldrb.w r3, [sp, #8]
+    movw  r5, #0x99
+    cmp   r3, r5
+    bne   .L10td
+    strh.w r2, [sp, #10]         @ 0x2000F80A <- 0x8899
+    ldrh.w r3, [sp, #10]
+    movw  r5, #0x8899
+    cmp   r3, r5
+    bne   .L10td
+    strb.w r2, [r0, #4095]       @ 0x200017FF <- 0x99 (imm12 = 0xFFF)
+    ldrb.w r3, [r0, #4095]
+    movw  r5, #0x99
+    cmp   r3, r5
+    bne   .L10td
+    strh.w r2, [r0, #4094]       @ 0x200017FE <- 0x8899 (imm12 = 0xFFE)
+    ldrh.w r3, [r0, #4094]
+    movw  r5, #0x8899
+    cmp   r3, r5
+    bne   .L10td
+    addw  sp, sp, #0x800         @ restore sp
+    b     .L10e
+.L10td:
+    b     fail
+.L10e:
+    @ 10e: PC-relative literal .W forms (Rn==1111): base = Align(PC+4,4),
+    @     U = ir[7] selects add/sub.  All four sizes read the pool word
+    @     .L10pl = 0x11228899 (byte 0x99, halfword 0x8899).
+    ldrb.w r3, .L10pl
+    movw  r5, #0x99
+    cmp   r3, r5
+    bne   .L10te
+    ldrh.w r3, .L10pl
+    movw  r5, #0x8899
+    cmp   r3, r5
+    bne   .L10te
+    ldrsb.w r3, .L10pl
+    movw  r5, #0xFF99
+    movt  r5, #0xFFFF
+    cmp   r3, r5
+    bne   .L10te
+    ldrsh.w r3, .L10pl
+    movw  r5, #0x8899
+    movt  r5, #0xFFFF
+    cmp   r3, r5
+    bne   .L10te
+    b     .L8d
+.L10te:
+    b     fail
 .L8d:
     @ 8d: LoadWritePC via ldr.w pc (Rt==15): the loaded word carries the
     @ Thumb bit, so PC redirects to pass — the .W load-to-PC path.
@@ -615,3 +757,6 @@ pass:
     .long 0x05634007      @ 9e: 0x56340078 lsr #4
 .Lexp9mvnlsl:
     .long 0x7FFFFFFF      @ 9e: ~(0x56340078 << 28)
+.L10pl:
+    .long 0x11228899      @ block [10e] literal pool word (byte 0x99,
+                          @ halfword 0x8899)

@@ -29,6 +29,14 @@
 //                via ldr.w pc and its PCFAULT corner, and the STR Rn/Rt==15
 //                plus unallocated .W UNDEF guards), and the unallocated .W
 //                ops staying UNDEF.
+//   Scenarios 43..54: Phase 5 step 6/7 — the data-processing (shifted
+//                register) family (all ten ops, every shift type and edge
+//                amount, flag rules, MOV/MVN shells, SP forms, register
+//                corners) and the byte/halfword immediate .W family
+//                (LDRB/LDRH/STRB/STRH/LDRSB/LDRSH: byte-lane and halfword
+//                steering, zero/sign extension, SP-relative and imm12=4095
+//                forms, the PC-relative literal forms with U=0/1, Rt==15
+//                PLD/PLI-as-NOP corners and the remaining UNDEF guards).
 //
 // The m_req bus-master protocol (single-cycle request pulses, no rvalid
 // without a request) is monitored continuously.
@@ -1124,18 +1132,18 @@ module tb_core;
                 check(halt_cause === HALT_PCFAULT, "s41b: halt cause != PCFAULT");
 
             // s42: UNDEF guards around the new arms: STR Rn==1111 (f8cf),
-            //      STR Rt==1111 (f8c0 f000), and the still-unallocated
-            //      byte/halfword .W ops LDRB (f891), STRH (f8a1), LDRH
-            //      (f8b1) — later phases.
+            //      STR Rt==1111 (f8c0 f000), and the step-7 byte/halfword
+            //      corners: STRB Rn==1111 (f88f), STRB Rt==1111 (f881
+            //      f000) and LDRB Rt==1101 (f891 d000).
             run_hw_image("s42a str rn15",   16'hF8CF, 16'h0000, 16'h0000,
                          16'h0000, 16'h0000, 2, HALT_UNDEF);
             run_hw_image("s42b str rt15",   16'hF8C0, 16'hF000, 16'h0000,
                          16'h0000, 16'h0000, 2, HALT_UNDEF);
-            run_hw_image("s42c ldrb.w",     16'hF891, 16'h0004, 16'h0000,
+            run_hw_image("s42c strb rn15",  16'hF88F, 16'h0000, 16'h0000,
                          16'h0000, 16'h0000, 2, HALT_UNDEF);
-            run_hw_image("s42d strh.w",     16'hF8A1, 16'h0004, 16'h0000,
+            run_hw_image("s42d strb rt15",  16'hF881, 16'hF000, 16'h0000,
                          16'h0000, 16'h0000, 2, HALT_UNDEF);
-            run_hw_image("s42e ldrh.w",     16'hF8B1, 16'h0004, 16'h0000,
+            run_hw_image("s42e ldrb rt13",  16'hF891, 16'hD000, 16'h0000,
                          16'h0000, 16'h0000, 2, HALT_UNDEF);
 
             // ---- Phase 5 step 6: data processing (shifted register),
@@ -1549,6 +1557,226 @@ module tb_core;
             run_hw_image("s48k and m15",     16'hEA01, 16'h000F, 16'h0000,
                          16'h0000, 16'h0000, 2, HALT_UNDEF);
             run_hw_image("s48l mvn m13",     16'hEA6F, 16'h000D, 16'h0000,
+                         16'h0000, 16'h0000, 2, HALT_UNDEF);
+
+            // ---- Phase 5 step 7: byte/halfword immediate .W family ----
+            // LDRB/LDRH/STRB/STRH .W (ir[10:8]==000, ir[7:4]==1001/1011/
+            // 1000/1010) and LDRSB/LDRSH .W (ir[10:8]==001, ir[7:4]==
+            // 1001/1011); hw2 = Rt imm12, address = Rn + ZeroExtend(imm12).
+            // Every byte pair below was verified against arm-none-eabi-as
+            // (docs/ENCODINGS.md).
+
+            // s49: LDRB/STRB .W — all four byte lanes (lane steering must
+            //      leave the other lanes untouched), zero extension of a
+            //      0x88 byte, SP-relative, imm12=0 and the imm12=4095
+            //      maximum.  r0 = 0x88 and r1 = 0x20000000 come from the
+            //      pool words at 0x40/0x44, above the svc at 0x3C so
+            //      execution never reaches them.
+            clear_sram;
+            clear_rom_head;
+            u_rom.mem[0] = 32'h2000_1000;
+            u_rom.mem[1] = 32'h0000_0009;
+            u_sram.mem[0]       = 32'hFFFF_FFFF;   // 0x20000000
+            u_sram.mem[16'h402] = 32'hFFFF_FFFF;   // 0x20001008 (sp+8)
+            u_sram.mem[16'h3FF] = 32'hFFFF_FFFF;   // 0x20000FFC (r1+4095)
+            poke_hw(32'h08, 16'h480D);             // ldr r0,[pc,#52] -> 0x40
+            poke_hw(32'h0A, 16'h490E);             // ldr r1,[pc,#56] -> 0x44
+            poke_hw(32'h0C, 16'hF881); poke_hw(32'h0E, 16'h0000); // strb.w r0,[r1]
+            poke_hw(32'h10, 16'hF881); poke_hw(32'h12, 16'h0001); // strb.w r0,[r1,#1]
+            poke_hw(32'h14, 16'hF881); poke_hw(32'h16, 16'h0002); // strb.w r0,[r1,#2]
+            poke_hw(32'h18, 16'hF881); poke_hw(32'h1A, 16'h0003); // strb.w r0,[r1,#3]
+            poke_hw(32'h1C, 16'hF891); poke_hw(32'h1E, 16'h2000); // ldrb.w r2,[r1]
+            poke_hw(32'h20, 16'hF891); poke_hw(32'h22, 16'h3001); // ldrb.w r3,[r1,#1]
+            poke_hw(32'h24, 16'hF891); poke_hw(32'h26, 16'h4002); // ldrb.w r4,[r1,#2]
+            poke_hw(32'h28, 16'hF891); poke_hw(32'h2A, 16'h5003); // ldrb.w r5,[r1,#3]
+            poke_hw(32'h2C, 16'hF88D); poke_hw(32'h2E, 16'h0008); // strb.w r0,[sp,#8]
+            poke_hw(32'h30, 16'hF89D); poke_hw(32'h32, 16'h6008); // ldrb.w r6,[sp,#8]
+            poke_hw(32'h34, 16'hF881); poke_hw(32'h36, 16'h0FFF); // strb.w r0,[r1,#4095]
+            poke_hw(32'h38, 16'hF891); poke_hw(32'h3A, 16'h7FFF); // ldrb.w r7,[r1,#4095]
+            poke_hw(32'h3C, 16'hDF00);             // svc at 0x3C
+            u_rom.mem[16] = 32'h0000_0088;         // pool word at 0x40
+            u_rom.mem[17] = 32'h2000_0000;         // pool word at 0x44
+            do_reset;
+            run_to_halt(300, ok);
+            check(ok, "s49: no halt within cycle cap");
+            if (ok) begin
+                check(halt_cause === HALT_SVC, "s49: halt cause != SVC");
+                chk_word(0,     32'h8888_8888, "s49 strb lanes 0-3");
+                chk_word(16'h402, 32'hFFFF_FF88, "s49 strb [sp,#8] lane 2");
+                chk_word(16'h3FF, 32'h88FF_FFFF, "s49 strb [r1,#4095] lane 3");
+                chk_reg(2, 32'h0000_0088, "s49 ldrb lane 0 zero-extended");
+                chk_reg(3, 32'h0000_0088, "s49 ldrb lane 1 zero-extended");
+                chk_reg(4, 32'h0000_0088, "s49 ldrb lane 2 zero-extended");
+                chk_reg(5, 32'h0000_0088, "s49 ldrb lane 3 zero-extended");
+                chk_reg(6, 32'h0000_0088, "s49 ldrb [sp,#8]");
+                chk_reg(7, 32'h0000_0088, "s49 ldrb [r1,#4095]");
+            end
+
+            // s50: LDRH/STRH .W — aligned halfwords at both lanes, the
+            //      other halfword untouched, zero extension, SP-relative
+            //      and the imm12=4094 maximum (odd offsets would be the
+            //      unaligned-within-word case, out of scope here).
+            clear_sram;
+            clear_rom_head;
+            u_rom.mem[0] = 32'h2000_1000;
+            u_rom.mem[1] = 32'h0000_0009;
+            u_sram.mem[0]       = 32'hFFFF_FFFF;
+            u_sram.mem[16'h401] = 32'hFFFF_FFFF;   // 0x20001004 (sp+4)
+            u_sram.mem[16'h3FF] = 32'hFFFF_FFFF;   // 0x20000FFC (r1+4094)
+            poke_hw(32'h08, 16'h4809);             // ldr r0,[pc,#36] -> 0x30
+            poke_hw(32'h0A, 16'h490A);             // ldr r1,[pc,#40] -> 0x34
+            poke_hw(32'h0C, 16'hF8A1); poke_hw(32'h0E, 16'h0000); // strh.w r0,[r1]
+            poke_hw(32'h10, 16'hF8A1); poke_hw(32'h12, 16'h0002); // strh.w r0,[r1,#2]
+            poke_hw(32'h14, 16'hF8B1); poke_hw(32'h16, 16'h2000); // ldrh.w r2,[r1]
+            poke_hw(32'h18, 16'hF8B1); poke_hw(32'h1A, 16'h3002); // ldrh.w r3,[r1,#2]
+            poke_hw(32'h1C, 16'hF8AD); poke_hw(32'h1E, 16'h0004); // strh.w r0,[sp,#4]
+            poke_hw(32'h20, 16'hF8BD); poke_hw(32'h22, 16'h4004); // ldrh.w r4,[sp,#4]
+            poke_hw(32'h24, 16'hF8A1); poke_hw(32'h26, 16'h0FFE); // strh.w r0,[r1,#4094]
+            poke_hw(32'h28, 16'hF8B1); poke_hw(32'h2A, 16'h5FFE); // ldrh.w r5,[r1,#4094]
+            poke_hw(32'h2C, 16'hDF00);             // svc at 0x2C
+            u_rom.mem[12] = 32'h1122_8899;         // pool word at 0x30
+            u_rom.mem[13] = 32'h2000_0000;         // pool word at 0x34
+            do_reset;
+            run_to_halt(300, ok);
+            check(ok, "s50: no halt within cycle cap");
+            if (ok) begin
+                check(halt_cause === HALT_SVC, "s50: halt cause != SVC");
+                chk_word(0,       32'h8899_8899, "s50 strh both lanes");
+                chk_word(16'h401, 32'hFFFF_8899, "s50 strh [sp,#4]");
+                chk_word(16'h3FF, 32'h8899_FFFF, "s50 strh [r1,#4094] upper");
+                chk_reg(2, 32'h0000_8899, "s50 ldrh low zero-extended");
+                chk_reg(3, 32'h0000_8899, "s50 ldrh high zero-extended");
+                chk_reg(4, 32'h0000_8899, "s50 ldrh [sp,#4]");
+                chk_reg(5, 32'h0000_8899, "s50 ldrh [r1,#4094]");
+            end
+
+            // s51: LDRSB/LDRSH .W — sign extension of 0x99 / 0x8899 from
+            //      both an Rn base and SP.
+            clear_sram;
+            clear_rom_head;
+            u_rom.mem[0] = 32'h2000_1000;
+            u_rom.mem[1] = 32'h0000_0009;
+            u_sram.mem[0]       = 32'h0000_0000;
+            u_sram.mem[16'h401] = 32'h1122_9988;   // 0x20001004 (sp+4)
+            poke_hw(32'h08, 16'h4807);             // ldr r0,[pc,#28] -> 0x28
+            poke_hw(32'h0A, 16'h4908);             // ldr r1,[pc,#32] -> 0x2C
+            poke_hw(32'h0C, 16'hF881); poke_hw(32'h0E, 16'h0000); // strb.w r0,[r1]
+            poke_hw(32'h10, 16'hF8A1); poke_hw(32'h12, 16'h0002); // strh.w r0,[r1,#2]
+            poke_hw(32'h14, 16'hF991); poke_hw(32'h16, 16'h2000); // ldrsb.w r2,[r1]
+            poke_hw(32'h18, 16'hF9B1); poke_hw(32'h1A, 16'h3002); // ldrsh.w r3,[r1,#2]
+            poke_hw(32'h1C, 16'hF99D); poke_hw(32'h1E, 16'h4004); // ldrsb.w r4,[sp,#4]
+            poke_hw(32'h20, 16'hF9BD); poke_hw(32'h22, 16'h5004); // ldrsh.w r5,[sp,#4]
+            poke_hw(32'h24, 16'hDF00);             // svc at 0x24
+            u_rom.mem[10] = 32'h1122_8899;         // pool word at 0x28
+            u_rom.mem[11] = 32'h2000_0000;         // pool word at 0x2C
+            do_reset;
+            run_to_halt(300, ok);
+            check(ok, "s51: no halt within cycle cap");
+            if (ok) begin
+                check(halt_cause === HALT_SVC, "s51: halt cause != SVC");
+                chk_reg(2, 32'hFFFF_FF99, "s51 ldrsb 0x99 sign-extended");
+                chk_reg(3, 32'hFFFF_8899, "s51 ldrsh 0x8899 sign-extended");
+                chk_reg(4, 32'hFFFF_FF88, "s51 ldrsb [sp,#4]");
+                chk_reg(5, 32'hFFFF_9988, "s51 ldrsh [sp,#4]");
+            end
+
+            // s52a: PC-relative literal .W forms (Rn==1111, U=1): base =
+            //       Align(epc+4,4).  All four sizes read the same pool
+            //       word at 0x28 = 0x11228899 (svc at 0x18 guards it).
+            clear_sram;
+            clear_rom_head;
+            u_rom.mem[0] = 32'h2000_1000;
+            u_rom.mem[1] = 32'h0000_0009;
+            poke_hw(32'h08, 16'hF89F); poke_hw(32'h0A, 16'h001C); // ldrb.w r0,[pc,#28]
+            poke_hw(32'h0C, 16'hF8BF); poke_hw(32'h0E, 16'h1018); // ldrh.w r1,[pc,#24]
+            poke_hw(32'h10, 16'hF99F); poke_hw(32'h12, 16'h2014); // ldrsb.w r2,[pc,#20]
+            poke_hw(32'h14, 16'hF9BF); poke_hw(32'h16, 16'h3010); // ldrsh.w r3,[pc,#16]
+            poke_hw(32'h18, 16'hDF00);             // svc at 0x18
+            u_rom.mem[10] = 32'h1122_8899;         // pool word at 0x28
+            do_reset;
+            run_to_halt(300, ok);
+            check(ok, "s52a: no halt within cycle cap");
+            if (ok) begin
+                check(halt_cause === HALT_SVC, "s52a: halt cause != SVC");
+                chk_reg(0, 32'h0000_0099, "s52a ldrb literal");
+                chk_reg(1, 32'h0000_8899, "s52a ldrh literal");
+                chk_reg(2, 32'hFFFF_FF99, "s52a ldrsb literal");
+                chk_reg(3, 32'hFFFF_8899, "s52a ldrsh literal");
+            end
+
+            // s52b: negative literal .W forms (U = ir[7] == 0): base =
+            //       Align(epc+4,4) MINUS imm12.  A 16-bit unconditional b
+            //       at 0x08 jumps over the pool words at 0x10/0x14 so the
+            //       negative-offset instructions at 0x24+ can reach them.
+            clear_sram;
+            clear_rom_head;
+            u_rom.mem[0] = 32'h2000_1000;
+            u_rom.mem[1] = 32'h0000_0009;
+            poke_hw(32'h08, 16'hE00C);             // b #24 -> 0x24
+            poke_hw(32'h24, 16'hF81F); poke_hw(32'h26, 16'h4018); // ldrb.w r4,[pc,#-24]
+            poke_hw(32'h28, 16'hF83F); poke_hw(32'h2A, 16'h5018); // ldrh.w r5,[pc,#-24]
+            poke_hw(32'h2C, 16'hF91F); poke_hw(32'h2E, 16'h601C); // ldrsb.w r6,[pc,#-28]
+            poke_hw(32'h30, 16'hDF00);             // svc at 0x30
+            u_rom.mem[4] = 32'h1122_8888;          // pool word at 0x10
+            u_rom.mem[5] = 32'h3344_8899;          // pool word at 0x14
+            do_reset;
+            run_to_halt(300, ok);
+            check(ok, "s52b: no halt within cycle cap");
+            if (ok) begin
+                check(halt_cause === HALT_SVC, "s52b: halt cause != SVC");
+                chk_reg(4, 32'h0000_0088, "s52b ldrb literal negative");
+                chk_reg(5, 32'h0000_8899, "s52b ldrh literal negative");
+                chk_reg(6, 32'hFFFF_FF99, "s52b ldrsb literal negative");
+            end
+
+            // s53: Rt==15 on a load is PLD/PLI — the spec redirects to the
+            //      prefetch hints, which execute as NOPs: no register
+            //      write, no bus access, execution continues.  Wrongly
+            //      implemented, the load would land in PC (PCFAULT or a
+            //      timeout instead of the SVC below).
+            clear_sram;
+            clear_rom_head;
+            u_rom.mem[0] = 32'h2000_1000;
+            u_rom.mem[1] = 32'h0000_0009;
+            poke_hw(32'h08, 16'hF891); poke_hw(32'h0A, 16'hF000); // ldrb.w r15,[r1]
+            poke_hw(32'h0C, 16'hF8B1); poke_hw(32'h0E, 16'hF000); // ldrh.w r15,[r1]
+            poke_hw(32'h10, 16'hF991); poke_hw(32'h12, 16'hF000); // ldrsb.w r15,[r1]
+            poke_hw(32'h14, 16'hF9B1); poke_hw(32'h16, 16'hF000); // ldrsh.w r15,[r1]
+            poke_hw(32'h18, 16'hF89F); poke_hw(32'h1A, 16'hF000); // ldrb.w r15,[pc]
+            poke_hw(32'h1C, 16'hF8BF); poke_hw(32'h1E, 16'hF000); // ldrh.w r15,[pc]
+            poke_hw(32'h20, 16'hF99F); poke_hw(32'h22, 16'hF000); // ldrsb.w r15,[pc]
+            poke_hw(32'h24, 16'hF9BF); poke_hw(32'h26, 16'hF000); // ldrsh.w r15,[pc]
+            poke_hw(32'h28, 16'hDF00);             // svc at 0x28
+            do_reset;
+            run_to_halt(300, ok);
+            check(ok, "s53: no halt within cycle cap");
+            if (ok) begin
+                check(halt_cause === HALT_SVC, "s53: halt cause != SVC");
+                chk_reg(0, 32'd0, "s53 r0 untouched by the PLD NOPs");
+                chk_reg(15, 32'h0000_002A, "s53 r15 = epc+2 of the svc");
+            end
+
+            // s54: remaining step-7 UNDEF guards: STRH Rn==1111, the
+            //      Rt==13 load corners, STRB/STRH Rt==13, and the deferred
+            //      neighbour spaces (register-offset LDRSB, T3 negative
+            //      LDRB, T4-space LDRH) staying UNDEF.
+            run_hw_image("s54a strh rn15",   16'hF8AF, 16'h0000, 16'h0000,
+                         16'h0000, 16'h0000, 2, HALT_UNDEF);
+            run_hw_image("s54b ldrh rt13",   16'hF8B1, 16'hD000, 16'h0000,
+                         16'h0000, 16'h0000, 2, HALT_UNDEF);
+            run_hw_image("s54c ldrsb rt13",  16'hF991, 16'hD000, 16'h0000,
+                         16'h0000, 16'h0000, 2, HALT_UNDEF);
+            run_hw_image("s54d ldrsh rt13",  16'hF93F, 16'hD000, 16'h0000,
+                         16'h0000, 16'h0000, 2, HALT_UNDEF);
+            run_hw_image("s54e strb rt13",   16'hF881, 16'hD000, 16'h0000,
+                         16'h0000, 16'h0000, 2, HALT_UNDEF);
+            run_hw_image("s54f strh rt13",   16'hF8A1, 16'hD000, 16'h0000,
+                         16'h0000, 16'h0000, 2, HALT_UNDEF);
+            run_hw_image("s54g ldrsb reg",   16'hF911, 16'h0002, 16'h0000,
+                         16'h0000, 16'h0000, 2, HALT_UNDEF);
+            run_hw_image("s54h ldrb neg",    16'hF811, 16'h0C04, 16'h0000,
+                         16'h0000, 16'h0000, 2, HALT_UNDEF);
+            run_hw_image("s54i ldrh puw",    16'hF831, 16'h0C04, 16'h0000,
                          16'h0000, 16'h0000, 2, HALT_UNDEF);
         end
     endtask

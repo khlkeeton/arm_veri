@@ -21,6 +21,8 @@
 //     32-bit unconditional B/BL .W (Phase 5).
 //   * 32-bit Thumb-2 (.W, Phase 5, partial): MOVW/MOVT, LDR (literal) .W,
 //     LDR/STR (immediate) .W (incl. the SP-relative Rn==13 form), the
+//     byte/halfword immediate family — LDRB/LDRH/STRB/STRH .W plus
+//     LDRSB/LDRSH .W and their PC-relative literal forms — the
 //     data-processing (shifted register) family — AND/BIC/ORR/ORN/EOR/
 //     ADD/ADC/SBC/SUB/RSB with the TST/TEQ/CMP/CMN and MOV/MVN aliases —
 //     the data-processing (modified immediate) family with its aliases and
@@ -1253,6 +1255,14 @@ module arm_core (
         //     address = Rn + ZeroExtend(imm12) (Rn==13 is the SP-relative
         //     form; LDR Rn==1111 is the literal form above, STR Rn==1111 is
         //     UNDEFINED)
+        //   * byte/halfword immediate .W (step 7) — LDRB/LDRH/STRB/STRH .W
+        //     (ir[10:8]==000, ir[7:4]==1001/1011/1000/1010) and LDRSB/LDRSH
+        //     .W (ir[10:8]==001, ir[7:4]==1001/1011); hw2 = Rt imm12,
+        //     address = Rn + ZeroExtend(imm12).  The Rn==1111 corners are
+        //     the PC-relative literal forms (base Align(PC,4), U = ir[7]
+        //     selects add/sub); stores with Rn==1111 are UNDEFINED.  Rt==15
+        //     on a load is PLD/PLI (executes as NOP), Rt==13 on a load and
+        //     Rt in {13,15} on a store are UNPREDICTABLE -> UNDEF.
         // Every other 32-bit encoding stays UNDEFINED until a later phase
         // (SSAT/SBFX/BFI bit-field ops, LDM/STM, multiply/divide, ...).
         // ====================================================================
@@ -1715,6 +1725,117 @@ module arm_core (
                 rd_c  = ir2[15:12];
                 d_imm = {20'd0, ir2[11:0]};
                 if (ir[3:0] == 4'd15 || ir2[15:12] == 4'd15)
+                    cls = CLS_UNDEF;
+            // ---- step 7: byte/halfword immediate .W family ----
+            // The G field (ir[10:8]) selects zero- vs sign-extension:
+            //   G==000: LDRB/LDRH (zero-extend) and STRB/STRH stores.
+            //   G==001: LDRSB/LDRSH (sign-extend); no store counterparts.
+            // Every form shares hw2 = Rt imm12 and the Rt rules below.
+            end else if (ir[15:11] == 5'b11111 && ir[3:0] == 4'b1111 &&
+                         (ir[10:8] == 3'b000 || ir[10:8] == 3'b001) &&
+                         ir[6:4] == 3'b001) begin
+                // LDRB (literal) .W / LDRSB (literal) .W:
+                // hw1 = 11111 G U 001 1111 (U = ir[7]), hw2 = Rt imm12.
+                // address = Align(PC,4) + (U ? +imm12 : -imm12).
+                // Rt==15 is PLD/PLI (executes as NOP); Rt==13 is
+                // UNPREDICTABLE -> UNDEF.
+                d_ls_rt = ir2[15:12];
+                if (d_ls_rt == 4'd15) begin
+                    d_nop = 1'b1;
+                end else if (d_ls_rt == 4'd13) begin
+                    cls = CLS_UNDEF;
+                end else begin
+                    cls          = CLS_LDR;
+                    d_ls_literal = 1'b1;
+                    d_ls_size    = 2'b10;
+                    d_ls_sign    = (ir[10:8] == 3'b001);
+                    d_imm        = ir[7] ? {20'd0, ir2[11:0]}
+                                         : (32'd0 - {20'd0, ir2[11:0]});
+                end
+            end else if (ir[15:11] == 5'b11111 && ir[3:0] == 4'b1111 &&
+                         (ir[10:8] == 3'b000 || ir[10:8] == 3'b001) &&
+                         ir[6:4] == 3'b011) begin
+                // LDRH (literal) .W / LDRSH (literal) .W:
+                // hw1 = 11111 G U 011 1111, hw2 = Rt imm12.  Same layout
+                // and Rt rules as the byte literal arm; size = halfword.
+                d_ls_rt = ir2[15:12];
+                if (d_ls_rt == 4'd15) begin
+                    d_nop = 1'b1;
+                end else if (d_ls_rt == 4'd13) begin
+                    cls = CLS_UNDEF;
+                end else begin
+                    cls          = CLS_LDR;
+                    d_ls_literal = 1'b1;
+                    d_ls_size    = 2'b01;
+                    d_ls_sign    = (ir[10:8] == 3'b001);
+                    d_imm        = ir[7] ? {20'd0, ir2[11:0]}
+                                         : (32'd0 - {20'd0, ir2[11:0]});
+                end
+            end else if (ir[15:11] == 5'b11111 && ir[3:0] != 4'b1111 &&
+                         (ir[10:8] == 3'b000 || ir[10:8] == 3'b001) &&
+                         ir[7:4] == 4'b1001) begin
+                // LDRB (immediate) .W / LDRSB (immediate) .W (T2):
+                // hw1 = 11111 G 1 001 Rn, hw2 = Rt imm12.  address =
+                // Rn + ZeroExtend(imm12) (Rn==13 is the SP-relative form;
+                // negative offsets use the separate T3 encoding, still
+                // UNDEF).  Rt==15 is PLD/PLI (NOP); Rt==13 is
+                // UNPREDICTABLE -> UNDEF.
+                d_ls_rt = ir2[15:12];
+                if (d_ls_rt == 4'd15) begin
+                    d_nop = 1'b1;
+                end else if (d_ls_rt == 4'd13) begin
+                    cls = CLS_UNDEF;
+                end else begin
+                    cls       = CLS_LDR;
+                    rd_a      = ir[3:0];
+                    d_ls_size = 2'b10;
+                    d_ls_sign = (ir[10:8] == 3'b001);
+                    d_imm     = {20'd0, ir2[11:0]};
+                end
+            end else if (ir[15:11] == 5'b11111 && ir[3:0] != 4'b1111 &&
+                         (ir[10:8] == 3'b000 || ir[10:8] == 3'b001) &&
+                         ir[7:4] == 4'b1011) begin
+                // LDRH (immediate) .W / LDRSH (immediate) .W (T2):
+                // hw1 = 11111 G 1 011 Rn, hw2 = Rt imm12.  Halfword size,
+                // sign per G; same Rt rules as the byte offset arm.
+                d_ls_rt = ir2[15:12];
+                if (d_ls_rt == 4'd15) begin
+                    d_nop = 1'b1;
+                end else if (d_ls_rt == 4'd13) begin
+                    cls = CLS_UNDEF;
+                end else begin
+                    cls       = CLS_LDR;
+                    rd_a      = ir[3:0];
+                    d_ls_size = 2'b01;
+                    d_ls_sign = (ir[10:8] == 3'b001);
+                    d_imm     = {20'd0, ir2[11:0]};
+                end
+            end else if (ir[15:11] == 5'b11111 && ir[10:8] == 3'b000 &&
+                         ir[7:4] == 4'b1000) begin
+                // STRB (immediate) .W (T2): hw1 = 11111 000 1000 Rn,
+                // hw2 = Rt imm12.  address = Rn + ZeroExtend(imm12).
+                // Rn==1111 is UNDEFINED; Rt in {13,15} is UNPREDICTABLE
+                // -> both UNDEF halts (file-header convention).
+                cls       = CLS_STR;
+                rd_a      = ir[3:0];
+                rd_c      = ir2[15:12];
+                d_imm     = {20'd0, ir2[11:0]};
+                d_ls_size = 2'b10;
+                if (ir[3:0] == 4'd15 || ir2[15:12] == 4'd13 ||
+                    ir2[15:12] == 4'd15)
+                    cls = CLS_UNDEF;
+            end else if (ir[15:11] == 5'b11111 && ir[10:8] == 3'b000 &&
+                         ir[7:4] == 4'b1010) begin
+                // STRH (immediate) .W (T2): hw1 = 11111 000 1010 Rn,
+                // hw2 = Rt imm12.  Halfword store; same UNDEF rules as
+                // the STRB arm.
+                cls       = CLS_STR;
+                rd_a      = ir[3:0];
+                rd_c      = ir2[15:12];
+                d_imm     = {20'd0, ir2[11:0]};
+                d_ls_size = 2'b01;
+                if (ir[3:0] == 4'd15 || ir2[15:12] == 4'd13 ||
+                    ir2[15:12] == 4'd15)
                     cls = CLS_UNDEF;
             end else begin
                 cls = CLS_UNDEF;
