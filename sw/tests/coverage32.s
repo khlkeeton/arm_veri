@@ -63,6 +63,9 @@
 @   [14] conditional B<c>.W (T3): the own-cond-field rule (NE taken /
 @                                     not taken, LT vs GE on live
 @                                     flags) and a backward bne.w loop.
+@   [15] bit-field data processing: SBFX/UBFX/BFI/BFC (sign/zero
+@                                     extension, mid-register
+@                                     insert/clear, flag immunity).
 @
 @ Unconditional B/BL .W (T4) are decoded since step [A]; conditional
 @ B<cond>.W (T3) joined in step [14].  Blocks [1]-[13] predate T3 and
@@ -70,8 +73,9 @@
 @ branches: blocks [1]-[5] share .Lfailtr, block [6] uses local
 @ .L6a/.L6b/.L6c, block [9] uses .L9ta-.L9tf and block [10] uses
 @ .L10ta-.L10te. Each trampoline hops to fail with a plain 16-bit B
-@ (11-bit offset, +-2048).  The far entry jump (b.w .Lmain) is the
-@ only other pre-step-14 32-bit branch.
+@ (11-bit offset, +-2048).  Blocks [14]-[15] postdate T3 and branch to
+@ fail with .w (T3) directly, so no trampolines.  The far entry jump
+@ (b.w .Lmain) is the only other pre-step-14 32-bit branch.
 @
 @ imm32 = SignExtend(S:I1:I2:imm10:imm11:'0'), S=ir[10], imm10=ir[9:0],
 @ J1=ir2[13], J2=ir2[11], imm11=ir2[10:0], I1=~(J1^S), I2=~(J2^S).
@@ -1181,9 +1185,53 @@ reset:
     b     fail
 .L14e:
     bge.w .L14f
-    b     .L8d                  @ correctly not taken
+    b     .L15                  @ correctly not taken -> [15]
 .L14f:
     b     fail
+.L15:
+    @ ---- [15] bit-field data processing: SBFX/UBFX/BFI/BFC (step 12) ----
+    @ hw1 op codes (ir[8:4], with ir[10]==0 and ir[9]==1): 10100 SBFX,
+    @ 10110 BFI (Rn==1111 redirects to BFC), 11100 UBFX; hw2 = 0
+    @ lsb[4:2] Rd lsb[1:0] 0 F[4:0], F = msb for BFI/BFC or width-1 for
+    @ the extract pair.  tb_core s67/s68 cover the full functional matrix
+    @ and every UNDEF corner; this block proves the decode on the SoC
+    @ 32-bit fetch path.  Fail branches use .w (T3) so range is a non-
+    @ issue, consistent with the post-step-11 blocks.
+    @ 15a: SBFX sign-extends a negative 16-bit field to -1.
+    movw  r1, #0x8001
+    movt  r1, #0xFFFF            @ r1 = 0xFFFF8001
+    sbfx  r2, r1, #16, #16       @ field r1[31:16]=0xFFFF, sign 1 -> -1
+    movw  r3, #0xFFFF
+    movt  r3, #0xFFFF            @ r3 = 0xFFFFFFFF
+    cmp   r2, r3
+    bne.w fail
+    @ 15b: UBFX zero-extends the same field.
+    ubfx  r4, r1, #16, #16       @ r4 = 0x0000FFFF
+    movw  r5, #0xFFFF            @ r5 = 0x0000FFFF
+    cmp   r4, r5
+    bne.w fail
+    @ 15c: BFI inserts r1's low byte into r6[15:8].
+    movw  r6, #0x25A5
+    movt  r6, #0x25A5            @ r6 = 0x25A525A5
+    bfi   r6, r1, #8, #8         @ r6[15:8] = r1[7:0] = 0x01
+    movw  r7, #0x01A5
+    movt  r7, #0x25A5            @ r7 = 0x25A501A5
+    cmp   r6, r7
+    bne.w fail
+    @ 15d: BFC clears r6[15:8] back out.
+    bfc   r6, #8, #8             @ r6 = 0x25A500A5
+    movw  r7, #0x00A5
+    movt  r7, #0x25A5            @ r7 = 0x25A500A5
+    cmp   r6, r7
+    bne.w fail
+    @ 15e: the family never writes flags — cmp 5,5 sets Z=1 (NE false),
+    @ a full-width BFI runs, and bne stays not-taken.
+    movs  r0, #5
+    movs  r1, #5
+    cmp   r0, r1                 @ Z=1 -> NE false
+    bfi   r2, r1, #0, #32        @ r2 = 5, flags untouched
+    bne.w fail                   @ NE still false -> not taken (correct)
+    b     .L8d
 .L8d:
     @ 8d: LoadWritePC via ldr.w pc (Rt==15): the loaded word carries the
     @ Thumb bit, so PC redirects to pass — the .W load-to-PC path.
@@ -1219,8 +1267,10 @@ pass:
     .long 0x5A
 .Lw5pc:
     .long .Lw5tgt + 1     @ Thumb bit set, per interworking rules
-    .space 1500           @ keeps .Lw5far beyond the 1020-byte imm8*4
+    .space 1248           @ keeps .Lw5far beyond the 1020-byte imm8*4
                           @ range but inside the imm12 4095 limit
+                          @ (trimmed from 1500 when step [15] added code;
+                          @ kept a multiple of 4 so .Lw5far stays aligned)
 .Lw5far:
     .long 0x3C
     .align 2

@@ -62,6 +62,11 @@
 //                backward offsets, the loop form, plus the UNDEF
 //                guards (IT-block use — even the last slot — and the
 //                hand-encoded cond 1110/1111 redirects).
+//   Scenarios 67..68: Phase 5 step 12 — the 32-bit bit-field family
+//                SBFX/UBFX/BFI/BFC (sign/zero extension, width 1/16/32,
+//                the lsb=31 boundary, mid-register insert/clear, the
+//                BFI Rn==15 -> BFC redirect and flag immunity) plus the
+//                UNDEF guards (d/n corners, msb<lsb, lsb+width-1>31).
 //
 // The m_req bus-master protocol (single-cycle request pulses, no rvalid
 // without a request) is monitored continuously.
@@ -2389,6 +2394,93 @@ module tb_core;
             run_hw_image("s66c b.w cond 1110",    16'hF380, 16'h8002,
                          16'h0000, 16'h0000, 16'h0000, 2, HALT_UNDEF);
             run_hw_image("s66d b.w cond 1111",    16'hF3C0, 16'h8002,
+                         16'h0000, 16'h0000, 16'h0000, 2, HALT_UNDEF);
+
+            // s67: the 32-bit bit-field family (step 12).  hw1 op codes
+            //      (ir[10]==0, ir[9]==1): 10100 SBFX, 10110 BFI (Rn==1111
+            //      redirects to BFC), 11100 UBFX;  hw2 = 0 lsb[4:2] Rd
+            //      lsb[1:0] 0 F[4:0] with F = msb (BFI/BFC) or width-1
+            //      (extract).  Every byte below is gas-verified.  r1 =
+            //      0xFFFF8001 is the source; the checks cover sign/zero
+            //      extension, width 1/16/31/32, the lsb=31 boundary, mid-
+            //      register insert/clear and flag immunity (cmp 5,3 left
+            //      N=0 Z=0 C=1 V=0 and nothing in the family writes flags).
+            clear_sram;
+            clear_rom_head;
+            u_rom.mem[0] = 32'h2000_1000;   // initial MSP
+            u_rom.mem[1] = 32'h0000_0009;   // reset vector -> 0x08 | 1
+            poke_hw(32'h08, 16'h2005);             // movs r0, #5
+            poke_hw(32'h0A, 16'hF05F); poke_hw(32'h0C, 16'h0C03); // movs.w r12,#3
+            poke_hw(32'h0E, 16'h4560);             // cmp r0, r12 (N=0 Z=0 C=1 V=0)
+            poke_hw(32'h10, 16'hF248); poke_hw(32'h12, 16'h0101); // movw r1,#0x8001
+            poke_hw(32'h14, 16'hF6CF); poke_hw(32'h16, 16'h71FF); // movt r1,#0xFFFF
+            poke_hw(32'h18, 16'hF341); poke_hw(32'h1A, 16'h420F); // sbfx r2,r1,#16,#16
+            poke_hw(32'h1C, 16'hF3C1); poke_hw(32'h1E, 16'h430F); // ubfx r3,r1,#16,#16
+            poke_hw(32'h20, 16'hF341); poke_hw(32'h22, 16'h0400); // sbfx r4,r1,#0,#1
+            poke_hw(32'h24, 16'hF3C1); poke_hw(32'h26, 16'h0540); // ubfx r5,r1,#1,#1
+            poke_hw(32'h28, 16'hF341); poke_hw(32'h2A, 16'h065E); // sbfx r6,r1,#1,#31
+            poke_hw(32'h2C, 16'hF3C1); poke_hw(32'h2E, 16'h071F); // ubfx r7,r1,#0,#32
+            poke_hw(32'h30, 16'hF242); poke_hw(32'h32, 16'h58A5); // movw r8,#0x25A5
+            poke_hw(32'h34, 16'hF2C2); poke_hw(32'h36, 16'h58A5); // movt r8,#0x25A5
+            poke_hw(32'h38, 16'hF361); poke_hw(32'h3A, 16'h280F); // bfi r8,r1,#8,#8
+            poke_hw(32'h3C, 16'hF361); poke_hw(32'h3E, 16'h091F); // bfi r9,r1,#0,#32
+            poke_hw(32'h40, 16'hF64F); poke_hw(32'h42, 16'h7AFF); // movw r10,#0xFFFF
+            poke_hw(32'h44, 16'hF6CF); poke_hw(32'h46, 16'h7AFF); // movt r10,#0xFFFF
+            poke_hw(32'h48, 16'hF36F); poke_hw(32'h4A, 16'h4A1F); // bfc r10,#16,#16
+            poke_hw(32'h4C, 16'hF64F); poke_hw(32'h4E, 16'h7BFF); // movw r11,#0xFFFF
+            poke_hw(32'h50, 16'hF6CF); poke_hw(32'h52, 16'h7BFF); // movt r11,#0xFFFF
+            poke_hw(32'h54, 16'hF36F); poke_hw(32'h56, 16'h0B0F); // bfc r11,#0,#16
+            poke_hw(32'h58, 16'hF3C1); poke_hw(32'h5A, 16'h75C0); // ubfx r5,r1,#31,#1
+            poke_hw(32'h5C, 16'hF361); poke_hw(32'h5E, 16'h78DF); // bfi r8,r1,#31,#1
+            poke_hw(32'h60, 16'hDF00);             // svc 0
+            do_reset;
+            run_to_halt(400, ok);
+            check(ok, "s67: no halt within cycle cap");
+            if (ok) begin
+                check(halt_cause === HALT_SVC, "s67: halt cause != SVC");
+                chk_reg( 1, 32'hFFFF_8001, "s67");  // source
+                chk_reg( 2, 32'hFFFF_FFFF, "s67");  // sbfx [31:16] sign
+                chk_reg( 3, 32'h0000_FFFF, "s67");  // ubfx [31:16]
+                chk_reg( 4, 32'hFFFF_FFFF, "s67");  // sbfx bit0 sign
+                chk_reg( 5, 32'h0000_0001, "s67");  // ubfx bit31 (boundary)
+                chk_reg( 6, 32'hFFFF_C000, "s67");  // sbfx [31:1] w31 sign
+                chk_reg( 7, 32'hFFFF_8001, "s67");  // ubfx whole (width 32)
+                chk_reg( 8, 32'hA5A5_01A5, "s67");  // bfi mid + bfi bit31
+                chk_reg( 9, 32'hFFFF_8001, "s67");  // bfi full copy
+                chk_reg(10, 32'h0000_FFFF, "s67");  // bfc high clear
+                chk_reg(11, 32'hFFFF_0000, "s67");  // bfc low clear
+                check(u_core.n_flag === 1'b0, "s67 N unchanged");
+                check(u_core.z_flag === 1'b0, "s67 Z unchanged");
+                check(u_core.c_flag === 1'b1, "s67 C unchanged");
+                check(u_core.v_flag === 1'b0, "s67 V unchanged");
+            end
+
+            // s68: step-12 UNDEF guards, all hand-encoded (gas rejects
+            //      every corner).  hw2 field order: 0 lsb[4:2] Rd lsb[1:0]
+            //      0 F[4:0].  d in {13,15}; n in {13,15} (extract only —
+            //      BFI's n==15 is the legal BFC redirect, covered by s67);
+            //      msb<lsb; lsb+width-1>31 (extract).
+            run_hw_image("s68a sbfx d=13", 16'hF341, 16'h0D0F,
+                         16'h0000, 16'h0000, 16'h0000, 2, HALT_UNDEF);
+            run_hw_image("s68b sbfx d=15", 16'hF341, 16'h0F0F,
+                         16'h0000, 16'h0000, 16'h0000, 2, HALT_UNDEF);
+            run_hw_image("s68c sbfx n=13", 16'hF34D, 16'h020F,
+                         16'h0000, 16'h0000, 16'h0000, 2, HALT_UNDEF);
+            run_hw_image("s68d sbfx n=15", 16'hF34F, 16'h020F,
+                         16'h0000, 16'h0000, 16'h0000, 2, HALT_UNDEF);
+            run_hw_image("s68e sbfx lsb+w>31", 16'hF341, 16'h7205,
+                         16'h0000, 16'h0000, 16'h0000, 2, HALT_UNDEF);
+            run_hw_image("s68f ubfx d=15", 16'hF3C1, 16'h0F0F,
+                         16'h0000, 16'h0000, 16'h0000, 2, HALT_UNDEF);
+            run_hw_image("s68g bfi d=13",  16'hF361, 16'h0D0F,
+                         16'h0000, 16'h0000, 16'h0000, 2, HALT_UNDEF);
+            run_hw_image("s68h bfi n=13",  16'hF36D, 16'h020F,
+                         16'h0000, 16'h0000, 16'h0000, 2, HALT_UNDEF);
+            run_hw_image("s68i bfi msb<lsb", 16'hF361, 16'h1202,
+                         16'h0000, 16'h0000, 16'h0000, 2, HALT_UNDEF);
+            run_hw_image("s68j bfc msb<lsb", 16'hF36F, 16'h1202,
+                         16'h0000, 16'h0000, 16'h0000, 2, HALT_UNDEF);
+            run_hw_image("s68k bfc d=15",  16'hF36F, 16'h0F0F,
                          16'h0000, 16'h0000, 16'h0000, 2, HALT_UNDEF);
         end
     endtask

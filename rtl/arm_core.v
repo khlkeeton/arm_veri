@@ -34,9 +34,10 @@
 //     the 32-bit (register) offsets (Rm LSL #0-3) and the T3 immediate
 //     post-/pre-indexed and negative-offset forms with base writeback,
 //     the multiply/divide family — MUL (T2 redirect), MLA/MLS,
-//     UMULL/SMULL and SDIV/UDIV — and the 32-bit LDM/STM family
-//     (LDM/LDMIA, STM/STMIA, LDMDB, STMDB, with the PC/LR list slots);
-//     every other 32-bit encoding halts UNDEFINED until a later step.
+//     UMULL/SMULL and SDIV/UDIV — the 32-bit LDM/STM family
+//     (LDM/LDMIA, STM/STMIA, LDMDB, STMDB, with the PC/LR list slots)
+//     and the bit-field family SBFX/UBFX/BFI/BFC; every other 32-bit
+//     encoding halts UNDEFINED until a later step.
 //   * IT blocks: full ITSTATE semantics; B<cond> uses its own condition field,
 //     every other instruction in a block uses IT[7:4] (CurrentCond(), §A7.3.1).
 //   * Reset: architectural vector fetch — SP from 0x00000000, PC from
@@ -336,8 +337,11 @@ module arm_core (
                                   // addresses r0-r7 only, never PC.
     reg  [2:0]  d_res_cls;        // writeback result source: 0 ALU, 1 MUL, 2 EXT,
                                   // 3 MOVW imm16, 4 MOVT {imm16, old[15:0]},
-                                  // 5 mod-imm MOV (imm32), 6 mod-imm MVN (~imm32)
+                                  // 5 mod-imm MOV (imm32), 6 mod-imm MVN (~imm32),
+                                  // 7 bit-field (SBFX/UBFX/BFI/BFC)
     reg  [2:0]  d_ext_op;         // extend/reverse select (d_res_cls==2)
+    reg  [1:0]  d_bf_sel;         // bit-field select (d_res_cls==7):
+                                  // 0 SBFX, 1 UBFX, 2 BFI, 3 BFC
     // ---- load/store control ----
     reg  [1:0]  d_ls_size;        // 00 word, 01 half, 10 byte
     reg         d_ls_sign;        // sign-extend on load
@@ -459,6 +463,37 @@ module arm_core (
         (d_ext_op == 3'd5) ? ext_rev16 :
                              ext_revsh;
 
+    // ---- bit-field results (SBFX/UBFX/BFI/BFC, step 12) ------------------
+    // hw2 = 0 lsb[4:2] Rd lsb[1:0] 0 F[4:0] with F = msb for BFI/BFC (the
+    // absolute top bit of the field) and F = width-1 for the extract forms
+    // (field = [lsb + width-1 : lsb]).  Operands: ra_data = Rn (source),
+    // rb_data = Rd (old destination).  The decode-time UNDEF guards below
+    // keep every executed field in range, so the variable shifts/masks
+    // never see out-of-range amounts.
+    wire [4:0]  bf_lsb  = {ir2[14:12], ir2[7:6]};
+    wire [4:0]  bf_f    = ir2[4:0];
+    wire [31:0] bf_low  = 32'hFFFF_FFFF >> (31 - bf_f);   // bits [bf_f:0]
+    wire [31:0] bf_mins = (32'hFFFF_FFFF << bf_lsb) & bf_low; // bits [msb:lsb]
+    // Extract: field = Rn[msb:lsb]; UBFX zero-extends, SBFX sign-extends
+    // from the field's top bit (field[bf_f]).
+    wire [31:0] bf_field = (ra_data >> bf_lsb) & bf_low;
+    wire [31:0] bf_sbfx  = bf_field[bf_f] ? (bf_field | ~bf_low) : bf_field;
+    // Insert: Rd[msb:lsb] = Rn[msb-lsb:0]; clear: Rd[msb:lsb] = 0.
+    wire [31:0] bf_bfi   = (rb_data & ~bf_mins) |
+                           ((ra_data << bf_lsb) & bf_mins);
+    wire [31:0] bf_bfc   = rb_data & ~bf_mins;
+    wire [31:0] bf_result =
+        (d_bf_sel == 2'd0) ? bf_sbfx  :
+        (d_bf_sel == 2'd1) ? bf_field :
+        (d_bf_sel == 2'd2) ? bf_bfi   :
+                             bf_bfc;
+    // Decode-time UNDEF guards (file-header convention):
+    //   bf_ovf: lsb + width-1 > 31 — extract forms only
+    //   bf_inv: msb < lsb — BFI/BFC only
+    wire [5:0] bf_sum = {1'b0, bf_lsb} + {1'b0, bf_f};
+    wire       bf_ovf = (bf_sum > 6'd31);
+    wire       bf_inv = (bf_f < bf_lsb);
+
     // Execute-cycle writeback result.
     wire [31:0] exec_result = (d_res_cls == 3'd1) ? mul_result :
                               (d_res_cls == 3'd2) ? ext_result :
@@ -466,6 +501,7 @@ module arm_core (
                               (d_res_cls == 3'd4) ? {mov_imm16, ra_data[15:0]} :
                               (d_res_cls == 3'd5) ? mi_imm32 :
                               (d_res_cls == 3'd6) ? ~mi_imm32 :
+                              (d_res_cls == 3'd7) ? bf_result :
                               alu_result;
 
     // Load/store address: base + offset.  The 32-bit register form shifts
@@ -611,6 +647,7 @@ module arm_core (
         d_c_exp      = 1'b0;
         d_pc_write   = 1'b0;
         d_res_cls    = 3'd0;
+        d_bf_sel     = 2'd0;
         d_ext_op     = 3'd0;
         rd_a         = 4'd0;
         rd_b         = 4'd0;
@@ -1328,6 +1365,10 @@ module arm_core (
         //   * data processing (plain binary immediate) — ir[15:11]==11110 with
         //     ir[9]==1 and ir[8:4]==00000 (Add Wide) / 01010 (Subtract Wide);
         //     Rn==1111 redirects to ADR (Align(PC,4) base)
+        //   * data processing (bit-field, step 12) — ir[15:11]==11110 with
+        //     ir[10]==0, ir[9]==1 and ir[8:4]==10100 (SBFX) / 10110 (BFI,
+        //     Rn==1111 redirects to BFC) / 11100 (UBFX); hw2 = 0 lsb[4:2]
+        //     Rd lsb[1:0] 0 F[4:0].  See the bf_* wire block.
         //   * LDR (literal) .W — ir[15:11]==11111, ir[10:8]==000, ir[7]=U,
         //     ir[6:4]==101, ir[3:0]==1111; hw2 = Rt imm12
         //   * LDR/STR (immediate) .W — ir[15:11]==11111, ir[10:8]==000,
@@ -1352,12 +1393,17 @@ module arm_core (
         //     100 unindexed subtract, 101/111 pre-indexed; 000/010 are
         //     UNDEFINED (P==0 && W==0) and 110 redirects to LDRBT (out of
         //     scope) -> UNDEF.  See docs/ENCODINGS.md.
+        //   * multiply/divide family (step 9) — ir[15:11]==11111 with
+        //     ir[10:8]==011 and op=ir[7:4] in {0000 (MLA/MLS/MUL slot,
+        //     Ra==1111 redirects to MUL T2), 1000 SMULL, 1001 SDIV,
+        //     1010 UMULL, 1011 UDIV}.  See the arm itself and
+        //     docs/ENCODINGS.md.
         //   * LDM/STM .W (step 10) — ir[15:11]==11101 with ir[10]==0,
         //     ir[6]==0 and ir[9:7] in {001, 010}: the 32-bit block
         //     transfers (LDM/LDMIA, STM/STMIA, LDMDB, STMDB).  See the
         //     arm itself and docs/ENCODINGS.md.
         // Every other 32-bit encoding stays UNDEFINED until a later phase
-        // (SSAT/SBFX/BFI bit-field ops, ...).
+        // (SSAT/USAT saturating ops, MSR/MRS/hints/UDF, ...).
         // ====================================================================
         default: begin
             if (ir[15:11] == 5'b11101 && ir[10] == 1'b0 && ir[6] == 1'b0 &&
@@ -1680,6 +1726,43 @@ module arm_core (
                     d_op1_sel = 2'd3;             // ADR: Align(PC,4) base
                 end
                 d_alu_op = (ir[8:4] == 5'b00000) ? ALU_ADD : ALU_SUB;
+            end else if (ir[15:11] == 5'b11110 && ir[10] == 1'b0 &&
+                          ir[9] == 1'b1 &&
+                          (ir[8:4] == 5'b10100 || ir[8:4] == 5'b10110 ||
+                           ir[8:4] == 5'b11100)) begin
+                // ---- data processing (bit-field), Table A5-12 ----
+                // ir[8:4]: 10100 SBFX, 10110 BFI (Rn==1111 redirects to
+                // BFC), 11100 UBFX.  hw2 = 0 lsb[4:2] Rd lsb[1:0] 0 F[4:0]
+                // (see the bf_* wire block for the field semantics).
+                // None of the family writes flags and there are no IT
+                // restrictions.  UNPREDICTABLE corners become UNDEF halts
+                // (file-header convention): d in {13,15}; n in {13,15}
+                // for the extract forms; n==13 for BFI; msb<lsb (BFI/BFC);
+                // lsb+width-1>31 (extract).  gas rejects every one of
+                // them, so only hand encoding can reach them.
+                cls       = CLS_ALU;
+                rd_a      = ir[3:0];        // Rn: the source register
+                rd_b      = ir2[11:8];      // Rd: old destination value
+                d_rd      = ir2[11:8];
+                d_wr_en   = 1'b1;
+                d_setflags= 1'b0;
+                d_res_cls = 3'd7;
+                if (ir2[11:8] == 4'd13 || ir2[11:8] == 4'd15) begin
+                    cls = CLS_UNDEF;                  // d in {13,15}
+                end else if (ir[8:4] == 5'b10110) begin
+                    if (ir[3:0] == 4'd15) begin       // BFI Rn==1111 -> BFC
+                        d_bf_sel = 2'd3;
+                        if (bf_inv) cls = CLS_UNDEF;  // msb < lsb
+                    end else begin                    // BFI proper
+                        d_bf_sel = 2'd2;
+                        if (ir[3:0] == 4'd13 || bf_inv)
+                            cls = CLS_UNDEF;          // n==13 or msb<lsb
+                    end
+                end else begin
+                    d_bf_sel = (ir[8:4] == 5'b10100) ? 2'd0 : 2'd1;
+                    if (ir[3:0] == 4'd13 || ir[3:0] == 4'd15 || bf_ovf)
+                        cls = CLS_UNDEF;              // n in {13,15} / overflow
+                end
             end else if (ir[15:11] == 5'b11110 && mi_op_ok) begin
                 // ---- data processing (modified immediate), Table A5-10 ----
                 // Aliases share the shell (see the wire-block comment): the

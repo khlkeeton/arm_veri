@@ -1033,14 +1033,76 @@ backwards); and cond `1110` packs as `ir[9:6]=1110` giving hw1
 `0xF380`, not `0xF0E0` — the latter silently decodes as a valid
 `bcc.w` and jumps into undecoded ROM.
 
+### Bit-field data processing — SBFX/UBFX/BFI/BFC (phase 5 step 12)
+
+Same "plain binary immediate" group as ADDW/SUBW/ADR
+(`ir[15:11]==11110`, `ir[10]==0`, `ir[9]==1`), dispatched on `ir[8:4]`:
+
+```
+ir[8:4] = 10100  SBFX     ir[3:0] = Rn (source)
+          10110  BFI      ir[3:0] = Rn;  Rn==1111 redirects to BFC
+          11100  UBFX     ir[3:0] = Rn (source)
+hw2 (ir2) = 0  lsb[4:2]  Rd[3:0]  lsb[1:0]  0  F[4:0]
+```
+
+`F` means different things per form: for the **extract** pair
+(SBFX/UBFX) `F = width-1` and the field is `Rn[lsb+F : lsb]`; for
+**BFI/BFC** `F = msb` (the absolute top bit) and the field is
+`Rd[msb : lsb]`. The result is selected by a new `d_res_cls==7`
+writeback path fed by the `bf_*` wire block:
+
+- **SBFX**: `field = (Rn >> lsb) & ((1<<F+1)-1)`, then sign-extend
+  from `field[F]` (OR in `~mask` when set).
+- **UBFX**: same field, zero-extended.
+- **BFI**: `Rd[msb:lsb] = Rn[msb-lsb : 0]` — i.e.
+  `(Rd_old & ~fieldmask) | ((Rn << lsb) & fieldmask)`.
+- **BFC**: `Rd[msb:lsb] = 0` — `Rd_old & ~fieldmask`.
+
+None of the family writes flags and there are no IT restrictions. The
+UNPREDICTABLE corners become deterministic UNDEF halts
+(file-header convention), all decode-time guards: `Rd ∈ {13,15}` for
+every form; `Rn ∈ {13,15}` for the extract forms only (BFI's `Rn==15`
+is the legal BFC redirect, not a corner); `msb < lsb` for BFI/BFC; and
+`lsb + width-1 > 31` for the extract forms. gas rejects every one of
+these, so they are only hand-encodable.
+
+Verified bytes (gas 13.2, model cross-checked byte-for-byte):
+
+| instruction | bytes | note |
+|-------------|-------|------|
+| `sbfx r2, r1, #16, #16` | `f341 420f` | op 10100, F=15 |
+| `ubfx r3, r1, #16, #16` | `f3c1 430f` | op 11100 |
+| `sbfx r4, r1, #0, #1`   | `f341 0400` | width 1, lsb 0 |
+| `sbfx r6, r1, #1, #31`  | `f341 065e` | width 31, lsb 1 |
+| `ubfx r7, r1, #0, #32`  | `f3c1 071f` | whole register, F=31 |
+| `bfi r8, r1, #8, #8`    | `f361 280f` | op 10110, F=msb=15 |
+| `bfi r9, r1, #0, #32`   | `f361 091f` | full-width copy |
+| `bfc r10, #16, #16`     | `f36f 4a1f` | BFI shell Rn=15, F=31 |
+
+Ground truth (tb_core s67 functional + s68 UNDEF guards). s67 runs the
+table above plus the lsb=31 boundaries (`ubfx r5,r1,#31,#1`,
+`bfi r8,r1,#31,#1`) against source `r1 = 0xFFFF8001`, checking
+sign/zero extension, widths 1/16/31/32, mid-register insert/clear and
+flag immunity (`cmp 5,3` leaves N=0 Z=0 C=1 V=0 and nothing in the
+family writes flags). s68a–k hand-encode each UNDEF corner.
+
+Test-authoring trap found the hard way: a full-width `sbfx rX, r1, #0,
+#32` (and `#0, #31` when bit 31 of the source is already set) is the
+**identity** — sign-extending a field whose top bit already matches the
+destination leaves every bit unchanged — so it is not an observable
+sign-extension test. s67 uses `#1, #31` instead, whose field
+(`r1[31:1] = 0x7FFFC000`, sign 1) yields `0xFFFFC000 ≠ r1`. The lesson
+for hand-computing expected bit-field results: run them through a
+model, never mental hex arithmetic.
+
 ### Still UNDEF in the 32-bit space (later phase-5 steps)
 
-Plain binary immediate ops other than ADDW/SUBW/ADR — SSAT/SSAT16, SBFX, BFI/
-BFC, USAT/USAT16 and the unallocated `ir[8:4]` values — MSR/MRS/hints/
-UDF (the rest of the branches-&-misc group, including the `1?10`
-unallocated `ir2` values in the `ir2[15]==1` branch space and the
-cond-111x T3 redirect). The decoder's `default` arm UNDEFs all of
-these.
+Plain binary immediate ops other than ADDW/SUBW/ADR and the bit-field
+family — the saturating ops SSAT/SSAT16, USAT/USAT16 and the remaining
+unallocated `ir[8:4]` values — MSR/MRS/hints/UDF (the rest of the
+branches-&-misc group, including the `1?10` unallocated `ir2` values in
+the `ir2[15]==1` branch space and the cond-111x T3 redirect). The
+decoder's `default` arm UNDEFs all of these.
 
 ## Deferred (later phases)
 
@@ -1052,6 +1114,6 @@ these.
   load/store indexing forms — (register) offsets and T3 immediate
   post-/pre-indexed, the multiply/divide family MUL/MLA/MLS/UMULL/
   SMULL/SDIV/UDIV, the 32-bit LDM/STM family LDM/LDMIA/STM/STMIA/
-  LDMDB/STMDB, and the conditional branch B<c>.W T3) and what is
-  still UNDEF.
+  LDMDB/STMDB, the conditional branch B<c>.W T3, and the bit-field
+  family SBFX/UBFX/BFI/BFC) and what is still UNDEF.
 - Exception model (SVC/BKPT become real exceptions), NVIC, MPU.
