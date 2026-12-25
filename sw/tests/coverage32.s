@@ -48,6 +48,13 @@
 @                                     walks, pre-indexed push/pop stacks
 @                                     and the SP-relative / imm8-extreme
 @                                     forms.
+@   [12] 32-bit multiply/divide family: MUL (the MLA-slot Ra==1111
+@                                     redirect), MLA/MLS, UMULL/SMULL
+@                                     (the signed/unsigned high-word
+@                                     distinction), SDIV/UDIV (truncate
+@                                     toward zero, divisor-zero and
+@                                     overflow corners) and the proof
+@                                     that none of them writes flags.
 @
 @ Only UNCONDITIONAL B/BL .W are decoded among branches, and gas promotes a
 @ far conditional B<cond> to the undecoded B<cond>.W — so every conditional
@@ -870,8 +877,142 @@ reset:
     cmp   r3, r4
     bne   .L11te
     addw  sp, sp, #0x7FC         @ restore sp to 0x20010000
-    b     .L8d
+    b     .L12
 .L11te:
+    b     fail
+.L12:
+    @ ---- [12] 32-bit multiply/divide family (step 9) ----
+    @ hw1 = 11111 011 op Rn: op 0000 = MLA/MLS/MUL slot (Ra==1111 in
+    @ the MLA slot redirects to MUL T2), 1000 SMULL, 1001 SDIV, 1010
+    @ UMULL, 1011 UDIV.  None of the family writes flags.  The UNDEF
+    @ corners (d/n/m/a in {13,15}, dHi==dLo, unallocated MLA-slot x)
+    @ are gas-rejected; tb_core s62 guards them.
+    @ 12a: MUL/MLA/MLS with negative operands.
+    movw r1, #0xFFFF
+    movt r1, #0xFFFF             @ r1 = -1
+    movw r2, #3
+    mul.w r3, r1, r2             @ r3 = -3 (low word)
+    movw r4, #0xFFFD
+    movt r4, #0xFFFF             @ r4 = -3
+    cmp   r3, r4
+    bne   .L12ta
+    movw r3, #0x100
+    mla   r4, r1, r2, r3         @ r4 = -3 + 0x100 = 0xFD
+    movw  r5, #0xFD
+    cmp   r4, r5
+    bne   .L12ta
+    mls   r4, r1, r2, r3         @ r4 = 0x100 - (-3) = 0x103
+    movw  r5, #0x103
+    cmp   r4, r5
+    bne   .L12ta
+    b     .L12b
+.L12ta:
+    b     fail
+.L12b:
+    @ 12b: UMULL — the unsigned 64-bit product of 0xFFFFFFFF^2.
+    movw r1, #0xFFFF
+    movt r1, #0xFFFF
+    movw r2, #0xFFFF
+    movt r2, #0xFFFF             @ r2 = -1 = 0xFFFFFFFF
+    umull r3, r4, r1, r2         @ 0xFFFFFFFE_00000001
+    movw  r5, #1
+    cmp   r3, r5
+    bne   .L12tb
+    movw  r5, #0xFFFE
+    movt  r5, #0xFFFF
+    cmp   r4, r5
+    bne   .L12tb
+    b     .L12c
+.L12tb:
+    b     fail
+.L12c:
+    @ 12c: SMULL — the signed high word of +6 is zero (the unsigned
+    @ product of the same operand bits would give 0xFFFFFFFB).
+    movw r1, #0xFFFE
+    movt r1, #0xFFFF             @ r1 = -2
+    movw r2, #0xFFFD
+    movt r2, #0xFFFF             @ r2 = -3
+    smull r3, r4, r1, r2         @ (-2)*(-3) = +6
+    movw  r5, #6
+    cmp   r3, r5
+    bne   .L12tc
+    cmp   r4, #0                 @ high word of +6 is zero
+    bne   .L12tc
+    smull r3, r4, r1, r1         @ (-2)*(-2) = +4
+    movw  r5, #4
+    cmp   r3, r5
+    bne   .L12tc
+    cmp   r4, #0
+    bne   .L12tc
+    b     .L12d
+.L12tc:
+    b     fail
+.L12d:
+    @ 12d: SDIV — truncate toward zero.
+    movw r1, #0xFFF9
+    movt r1, #0xFFFF             @ r1 = -7
+    movw r2, #2
+    sdiv r3, r1, r2              @ -7/2 = -3 (not -4)
+    movw  r5, #0xFFFD
+    movt  r5, #0xFFFF
+    cmp   r3, r5
+    bne   .L12td
+    b     .L12e
+.L12td:
+    b     fail
+.L12e:
+    @ 12e: SDIV corners — the 0x80000000 / -1 overflow wraps to
+    @ 0x80000000 and a zero divisor gives 0.
+    movw r1, #0
+    movt r1, #0x8000             @ r1 = 0x80000000
+    movw r2, #0xFFFF
+    movt r2, #0xFFFF             @ r2 = -1
+    sdiv r3, r1, r2              @ overflow -> 0x80000000
+    cmp   r3, r1
+    bne   .L12te
+    movw  r2, #0
+    sdiv  r3, r1, r2             @ divisor zero -> 0
+    cmp   r3, #0
+    bne   .L12te
+    b     .L12f
+.L12te:
+    b     fail
+.L12f:
+    @ 12f: UDIV — quotient and the divisor-zero corner.
+    movw r1, #0xFFFF
+    movt r1, #0xFFFF
+    movw r2, #3
+    udiv r3, r1, r2              @ 0xFFFFFFFF/3 = 0x55555555
+    movw  r5, #0x5555
+    movt  r5, #0x5555
+    cmp   r3, r5
+    bne   .L12tf
+    movw  r2, #0
+    udiv  r3, r1, r2             @ divisor zero -> 0
+    cmp   r3, #0
+    bne   .L12tf
+    b     .L12g
+.L12tf:
+    b     fail
+.L12g:
+    @ 12g: the family never writes flags — cmp sets N=0 Z=0 C=1 V=1,
+    @ six family instructions run, and bmi/beq/bcc/bvc must all stay
+    @ NOT taken.
+    movw r1, #0
+    movt r1, #0x8000             @ r1 = 0x80000000
+    movw r2, #1
+    cmp.w r1, r2                 @ N=0 Z=0 C=1 V=1
+    sdiv r3, r1, r2
+    mul.w r3, r1, r2
+    umull r3, r4, r1, r2
+    mla   r3, r1, r2, r2
+    mls   r3, r1, r2, r2
+    bmi   .L12tg
+    beq   .L12tg
+    bcc   .L12tg
+    bvc   .L12tg
+    b     .L8d
+.L12tg:
     b     fail
 .L8d:
     @ 8d: LoadWritePC via ldr.w pc (Rt==15): the loaded word carries the
@@ -908,7 +1049,8 @@ pass:
     .long 0x5A
 .Lw5pc:
     .long .Lw5tgt + 1     @ Thumb bit set, per interworking rules
-    .space 2000           @ keeps .Lw5far beyond the 1020-byte imm8*4 range
+    .space 1500           @ keeps .Lw5far beyond the 1020-byte imm8*4
+                          @ range but inside the imm12 4095 limit
 .Lw5far:
     .long 0x3C
     .align 2

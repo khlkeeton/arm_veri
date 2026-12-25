@@ -45,6 +45,12 @@
 //                NOP corner, the register-form Rt==15 LoadWritePC path and
 //                the step-8 UNDEF guards (unallocated markers, Rm/Rt
 //                corners, wback with Rn==Rt).
+//   Scenarios 61..62: Phase 5 step 9 — the 32-bit multiply/divide family:
+//                MUL (the MLA-slot Ra==1111 redirect), MLA/MLS, UMULL/SMULL
+//                (64-bit products), SDIV/UDIV (truncate-toward-zero, the
+//                divisor-zero and overflow corners) and the proof that
+//                none of them writes flags, plus the step-9 UNDEF guards
+//                (d/n/m/a corners, dHi==dLo, unallocated MLA-slot x).
 //
 // The m_req bus-master protocol (single-cycle request pulses, no rvalid
 // without a request) is monitored continuously.
@@ -2018,6 +2024,128 @@ module tb_core;
             check(ok, "s60b: no halt within cycle cap");
             if (ok)
                 check(halt_cause === HALT_PCFAULT, "s60b: halt cause != PCFAULT");
+
+            // s61: 32-bit multiply/divide family (step 9) — arithmetic.
+            //      Results land in SRAM words at 0x20000800+4k.  The last
+            //      block proves the family never writes flags: cmp sets
+            //      N=0 Z=0 C=1 V=1, then sdiv/mul/umull/mla/mls run.
+            clear_sram;
+            clear_rom_head;
+            u_rom.mem[0] = 32'h2000_1000;
+            u_rom.mem[1] = 32'h0000_0009;
+            poke_hw(32'h08, 16'hF640); poke_hw(32'h0A, 16'h0000); // movw r0,#0x800
+            poke_hw(32'h0C, 16'hF2C2); poke_hw(32'h0E, 16'h0000); // movt r0,#0x2000
+            poke_hw(32'h10, 16'hF64F); poke_hw(32'h12, 16'h71FF); // movw r1,#0xFFFF
+            poke_hw(32'h14, 16'hF6CF); poke_hw(32'h16, 16'h71FF); // movt r1,#0xFFFF
+            poke_hw(32'h18, 16'hF240); poke_hw(32'h1A, 16'h0203); // movw r2,#3
+            poke_hw(32'h1C, 16'hFB01); poke_hw(32'h1E, 16'hF402); // mul.w r4,r1,r2
+            poke_hw(32'h20, 16'hF8C0); poke_hw(32'h22, 16'h4000); // str.w r4,[r0]
+            poke_hw(32'h24, 16'hF240); poke_hw(32'h26, 16'h1300); // movw r3,#0x100
+            poke_hw(32'h28, 16'hFB01); poke_hw(32'h2A, 16'h3402); // mla r4,r1,r2,r3
+            poke_hw(32'h2C, 16'hF8C0); poke_hw(32'h2E, 16'h4004); // str.w r4,[r0,#4]
+            poke_hw(32'h30, 16'hFB01); poke_hw(32'h32, 16'h3412); // mls r4,r1,r2,r3
+            poke_hw(32'h34, 16'hF8C0); poke_hw(32'h36, 16'h4008); // str.w r4,[r0,#8]
+            poke_hw(32'h38, 16'hF64F); poke_hw(32'h3A, 16'h72FF); // movw r2,#0xFFFF
+            poke_hw(32'h3C, 16'hF6CF); poke_hw(32'h3E, 16'h72FF); // movt r2,#0xFFFF
+            poke_hw(32'h40, 16'hFBA1); poke_hw(32'h42, 16'h4502); // umull r4,r5,r1,r2
+            poke_hw(32'h44, 16'hF8C0); poke_hw(32'h46, 16'h400C); // str.w r4,[r0,#12]
+            poke_hw(32'h48, 16'hF8C0); poke_hw(32'h4A, 16'h5010); // str.w r5,[r0,#16]
+            poke_hw(32'h4C, 16'hF64F); poke_hw(32'h4E, 16'h71FE); // movw r1,#0xFFFE
+            poke_hw(32'h50, 16'hF6CF); poke_hw(32'h52, 16'h71FF); // movt r1,#0xFFFF
+            poke_hw(32'h54, 16'hF64F); poke_hw(32'h56, 16'h72FD); // movw r2,#0xFFFD
+            poke_hw(32'h58, 16'hF6CF); poke_hw(32'h5A, 16'h72FF); // movt r2,#0xFFFF
+            poke_hw(32'h5C, 16'hFB81); poke_hw(32'h5E, 16'h4502); // smull r4,r5,r1,r2
+            poke_hw(32'h60, 16'hF8C0); poke_hw(32'h62, 16'h4014); // str.w r4,[r0,#20]
+            poke_hw(32'h64, 16'hF8C0); poke_hw(32'h66, 16'h5018); // str.w r5,[r0,#24]
+            poke_hw(32'h68, 16'hFB81); poke_hw(32'h6A, 16'h4501); // smull r4,r5,r1,r1
+            poke_hw(32'h6C, 16'hF8C0); poke_hw(32'h6E, 16'h401C); // str.w r4,[r0,#28]
+            poke_hw(32'h70, 16'hF64F); poke_hw(32'h72, 16'h71F9); // movw r1,#0xFFF9
+            poke_hw(32'h74, 16'hF6CF); poke_hw(32'h76, 16'h71FF); // movt r1,#0xFFFF
+            poke_hw(32'h78, 16'hF240); poke_hw(32'h7A, 16'h0202); // movw r2,#2
+            poke_hw(32'h7C, 16'hFB91); poke_hw(32'h7E, 16'hF4F2); // sdiv r4,r1,r2
+            poke_hw(32'h80, 16'hF8C0); poke_hw(32'h82, 16'h4020); // str.w r4,[r0,#32]
+            poke_hw(32'h84, 16'hF240); poke_hw(32'h86, 16'h0100); // movw r1,#0
+            poke_hw(32'h88, 16'hF2C8); poke_hw(32'h8A, 16'h0100); // movt r1,#0x8000
+            poke_hw(32'h8C, 16'hF64F); poke_hw(32'h8E, 16'h72FF); // movw r2,#0xFFFF
+            poke_hw(32'h90, 16'hF6CF); poke_hw(32'h92, 16'h72FF); // movt r2,#0xFFFF
+            poke_hw(32'h94, 16'hFB91); poke_hw(32'h96, 16'hF4F2); // sdiv r4,r1,r2
+            poke_hw(32'h98, 16'hF8C0); poke_hw(32'h9A, 16'h4024); // str.w r4,[r0,#36]
+            poke_hw(32'h9C, 16'hF240); poke_hw(32'h9E, 16'h0200); // movw r2,#0
+            poke_hw(32'hA0, 16'hFB91); poke_hw(32'hA2, 16'hF4F2); // sdiv r4,r1,r2
+            poke_hw(32'hA4, 16'hF8C0); poke_hw(32'hA6, 16'h4028); // str.w r4,[r0,#40]
+            poke_hw(32'hA8, 16'hF64F); poke_hw(32'hAA, 16'h71FF); // movw r1,#0xFFFF
+            poke_hw(32'hAC, 16'hF6CF); poke_hw(32'hAE, 16'h71FF); // movt r1,#0xFFFF
+            poke_hw(32'hB0, 16'hF240); poke_hw(32'hB2, 16'h0203); // movw r2,#3
+            poke_hw(32'hB4, 16'hFBB1); poke_hw(32'hB6, 16'hF4F2); // udiv r4,r1,r2
+            poke_hw(32'hB8, 16'hF8C0); poke_hw(32'hBA, 16'h402C); // str.w r4,[r0,#44]
+            poke_hw(32'hBC, 16'hF240); poke_hw(32'hBE, 16'h0200); // movw r2,#0
+            poke_hw(32'hC0, 16'hFBB1); poke_hw(32'hC2, 16'hF4F2); // udiv r4,r1,r2
+            poke_hw(32'hC4, 16'hF8C0); poke_hw(32'hC6, 16'h4030); // str.w r4,[r0,#48]
+            poke_hw(32'hC8, 16'hF240); poke_hw(32'hCA, 16'h0100); // movw r1,#0
+            poke_hw(32'hCC, 16'hF2C8); poke_hw(32'hCE, 16'h0100); // movt r1,#0x8000
+            poke_hw(32'hD0, 16'hF240); poke_hw(32'hD2, 16'h0201); // movw r2,#1
+            poke_hw(32'hD4, 16'hEBB1); poke_hw(32'hD6, 16'h0F02); // cmp.w r1,r2
+            poke_hw(32'hD8, 16'hFB91); poke_hw(32'hDA, 16'hF4F2); // sdiv r4,r1,r2
+            poke_hw(32'hDC, 16'hFB01); poke_hw(32'hDE, 16'hF402); // mul.w r4,r1,r2
+            poke_hw(32'hE0, 16'hFBA1); poke_hw(32'hE2, 16'h4502); // umull r4,r5,r1,r2
+            poke_hw(32'hE4, 16'hFB01); poke_hw(32'hE6, 16'h2402); // mla r4,r1,r2,r2
+            poke_hw(32'hE8, 16'hFB01); poke_hw(32'hEA, 16'h2412); // mls r4,r1,r2,r2
+            poke_hw(32'hEC, 16'hDF00);             // svc at 0xEC
+            do_reset;
+            run_to_halt(900, ok);
+            check(ok, "s61: no halt within cycle cap");
+            if (ok) begin
+                check(halt_cause === HALT_SVC, "s61: halt cause != SVC");
+                chk_word(16'h200, 32'hFFFF_FFFD, "s61 mul (-1)*3");
+                chk_word(16'h201, 32'h0000_00FD, "s61 mla (-1)*3+0x100");
+                chk_word(16'h202, 32'h0000_0103, "s61 mls 0x100-(-1)*3");
+                chk_word(16'h203, 32'h0000_0001, "s61 umull lo (-1)*(-1)");
+                chk_word(16'h204, 32'hFFFF_FFFE, "s61 umull hi (-1)*(-1)");
+                chk_word(16'h205, 32'h0000_0006, "s61 smull lo (-2)*(-3)");
+                chk_word(16'h206, 32'h0000_0000, "s61 smull hi (-2)*(-3)");
+                chk_word(16'h207, 32'h0000_0004, "s61 smull lo (-2)*(-2)");
+                chk_word(16'h208, 32'hFFFF_FFFD, "s61 sdiv (-7)/2 trunc");
+                chk_word(16'h209, 32'h8000_0000, "s61 sdiv overflow wrap");
+                chk_word(16'h20A, 32'h0000_0000, "s61 sdiv x/0");
+                chk_word(16'h20B, 32'h5555_5555, "s61 udiv 0xFFFFFFFF/3");
+                chk_word(16'h20C, 32'h0000_0000, "s61 udiv x/0");
+                check(u_core.n_flag === 1'b0, "s61 N unchanged");
+                check(u_core.z_flag === 1'b0, "s61 Z unchanged");
+                check(u_core.c_flag === 1'b1, "s61 C unchanged");
+                check(u_core.v_flag === 1'b1, "s61 V unchanged");
+            end
+
+            // s62: step-9 UNDEF guards — every UNPREDICTABLE corner the
+            //      spec pins down for the multiply/divide family (d/n/m in
+            //      {13,15}, MLA a==13, MLS a in {13,15}, dHi==dLo, the
+            //      unallocated MLA-slot x field).  Hand-encoded because
+            //      gas rejects all of them.
+            run_hw_image("s62a mla a13",     16'hFB01, 16'hD002, 16'h0000,
+                         16'h0000, 16'h0000, 2, HALT_UNDEF);
+            run_hw_image("s62b mla d13",     16'hFB01, 16'h3D02, 16'h0000,
+                         16'h0000, 16'h0000, 2, HALT_UNDEF);
+            run_hw_image("s62c mla n15",     16'hFB0F, 16'h3002, 16'h0000,
+                         16'h0000, 16'h0000, 2, HALT_UNDEF);
+            run_hw_image("s62d mla m15",     16'hFB01, 16'h300F, 16'h0000,
+                         16'h0000, 16'h0000, 2, HALT_UNDEF);
+            run_hw_image("s62e mls a15",     16'hFB01, 16'hF012, 16'h0000,
+                         16'h0000, 16'h0000, 2, HALT_UNDEF);
+            run_hw_image("s62f mul d15",     16'hFB01, 16'hFF02, 16'h0000,
+                         16'h0000, 16'h0000, 2, HALT_UNDEF);
+            run_hw_image("s62g um dhi==dlo", 16'hFBA1, 16'h1102, 16'h0000,
+                         16'h0000, 16'h0000, 2, HALT_UNDEF);
+            run_hw_image("s62h um dlo13",    16'hFBA1, 16'hD002, 16'h0000,
+                         16'h0000, 16'h0000, 2, HALT_UNDEF);
+            run_hw_image("s62i sdiv n13",    16'hFB9D, 16'hF0F2, 16'h0000,
+                         16'h0000, 16'h0000, 2, HALT_UNDEF);
+            run_hw_image("s62j udiv d15",    16'hFBB1, 16'hFFF2, 16'h0000,
+                         16'h0000, 16'h0000, 2, HALT_UNDEF);
+            run_hw_image("s62k mls m15",     16'hFB01, 16'h301F, 16'h0000,
+                         16'h0000, 16'h0000, 2, HALT_UNDEF);
+            run_hw_image("s62l smull n15",   16'hFB8F, 16'h4502, 16'h0000,
+                         16'h0000, 16'h0000, 2, HALT_UNDEF);
+            run_hw_image("s62m mla x010",    16'hFB01, 16'h3022, 16'h0000,
+                         16'h0000, 16'h0000, 2, HALT_UNDEF);
         end
     endtask
 

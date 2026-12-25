@@ -841,11 +841,85 @@ pre-indexed transfer uses the NEW value (s58) — coverage32 [11d] pins the
 stack-discipline distinction (push = pre-indexed store, pop = post-indexed
 load).
 
+### Multiply/divide family — `11111 011 op Rn`  (phase 5 step 9)
+
+The whole family lives at `ir[15:11]==11111`, `ir[10:8]==011`; the op
+nibble is `ir[7:4]` (it spans hw1 bit 7 and all of hw2's leading nibble
+space, so `ir[10:7]` is *not* a clean field boundary):
+
+```
+ir  (hw1): 11111 011 op Rn        op = ir[7:4]
+ir2 (hw2): operands, per op:
+  op=0000  MLA/MLS/MUL slot:  Ra Rd x Rm     x = ir2[7:4]
+              x==0000 -> MLA (Ra==1111 redirects to MUL T2)
+              x==0001 -> MLS; all other x unallocated -> UNDEF
+  op=1000  SMULL:  RdLo RdHi 4'b0000 Rm     (64-bit signed product)
+  op=1001  SDIV:   4'b1111 Rd 4'b1111 Rm
+  op=1010  UMULL:  RdLo RdHi 4'b0000 Rm     (64-bit unsigned product)
+  op=1011  UDIV:   4'b1111 Rd 4'b1111 Rm
+```
+
+**Flags**: the family *never* writes them. MUL T1 (16-bit) sets N/Z outside
+an IT block; MUL T2 / MLA / MLS / UMULL / SMULL have `setflags=FALSE`;
+SDIV/UDIV's Operation block leaves the flags alone entirely (s61 /
+coverage32 [12g] pin this with `cmp` + six family instructions +
+`bmi/beq/bcc/bvc` staying not-taken).
+
+**Corners** (every UNPREDICTABLE case the spec pins down is UNDEF; gas
+rejects all of them, so they are hand-encoded in tb_core s62):
+
+| form | rule |
+|------|------|
+| any of d/n/m in `{13,15}` (all six forms) | UNPREDICTABLE -> UNDEF |
+| MLA `Ra==1111` (x==0000) | **redirect to MUL T2** (executes: Rd = Rn*Rm, no flags) |
+| MLA `Ra==13` | UNDEF (the redirect wins when Ra==1111) |
+| MLS `Ra in {13,15}` | UNDEF — *no* redirect, unlike MLA |
+| UMULL/SMULL `RdHi==RdLo` | UNPREDICTABLE -> UNDEF |
+| MLA slot x other than `0000`/`0001` | unallocated -> UNDEF |
+
+**Datapath**: the low word of MUL/MLA/MLS and of the products is
+sign-invariant (two's complement), so one unsigned 32x32 product feeds
+all of them: MLA = lo + Ra, MLS = Ra − lo. SMULL needs a *separate*
+sign-extended 64-bit signed product for its high word (e.g. `(-2)*(-3)`
+= +6 with high word 0, while the unsigned product of the same bits is
+`0xFFFFFFFB_00000006`). UMULL/SMULL write the RdLo/RdHi **pair** in one
+cycle (`d_mul_rdhi`; the decoder UNDEFs `RdHi==RdLo` so the writes never
+collide). SDIV rounds toward zero; divisor 0 gives **0** (no trap);
+`0x80000000 / -1` wraps to **0x80000000** (the spec's overflow note).
+The signed division must live in its own `$signed` wire — inside the
+mixed-sign result ternary, Verilog's expression context would coerce the
+division back to unsigned.
+
+Verified bytes (gas 13.2):
+
+| instruction | bytes | note |
+|-------------|-------|------|
+| `mla r0, r1, r2, r3` | `fb01 3002` | Ra=3, Rd=0, x=0000 |
+| `mla r12, r1, r2, r3` | `fb01 3c02` | Ra=12 (legal, non-redirect) |
+| `mls r0, r1, r2, r3` | `fb01 3012` | x=0001 |
+| `mul.w r0, r1, r2` | `fb01 f002` | Ra==1111 redirect, Rd=0 |
+| `mul.w r12, r1, r2` | `fb01 fc02` | redirect target with Rd=12 |
+| `umull r0, r1, r2, r3` | `fba2 0103` | RdLo=0, RdHi=1 |
+| `smull r4, r5, r6, r7` | `fb86 4507` | op=1000 |
+| `sdiv r0, r1, r2` | `fb91 f0f2` | hw2 = 1111 Rd 1111 Rm |
+| `udiv r3, r4, r5` | `fbb4 f3f5` | op=1011 |
+| `smull fp, ip, r1, r2` | `fb81 bc02` | RdLo=12, RdHi=15 — legal pair |
+
+Arithmetic ground truth (tb_core s61 + coverage32 [12]): `(-1)*3` ->
+`0xFFFFFFFD`, `(-1)*3+0x100` -> `0xFD`, `0x100-(-1)*3` -> `0x103`,
+`0xFFFFFFFF^2` -> `0xFFFFFFFE_00000001`, `(-2)*(-3)` -> `+6` (high word
+0), `(-7)/2` -> `-3` (truncate toward zero, *not* -4), `0x80000000/-1`
+-> `0x80000000`, `x/0` -> 0, `0xFFFFFFFF/3` -> `0x55555555`.
+
+gas additionally rejects `muls`, `mlas`, `umullt`/`smullt`, `ldmda` and
+any family operand in `{13,15}` — the corner rules above are therefore
+only enforced by the hardware (s62).
+
 ### Still UNDEF in the 32-bit space (later phase-5 steps)
 
 Plain binary immediate ops other than ADDW/SUBW/ADR — SSAT/SSAT16, SBFX, BFI/
 BFC, USAT/USAT16 and the unallocated `ir[8:4]` values — LDM/STM (`.W`),
-multiply/divide, conditional `B<c>.W` (T3), MSR/MRS/hints/UDF (the rest of
+conditional `B<c>.W` (T3), MSR/MRS/hints/UDF (the rest of
 the branches-&-misc group). The decoder's `default` arm UNDEFs all of these.
 
 ## Deferred (later phases)
@@ -854,7 +928,8 @@ the branches-&-misc group). The decoder's `default` arm UNDEFs all of these.
   what phase 5 decoded so far (unconditional B/BL `.W`, MOVW/MOVT, modified
   immediate, plain binary immediate ADDW/SUBW + 32-bit ADR, data processing
   (shifted register), LDR literal `.W`, LDR/STR immediate `.W`, the
-  byte/halfword immediate family LDRB/LDRH/STRB/STRH/LDRSB/LDRSH `.W`, and
-  the load/store indexing forms — (register) offsets and T3 immediate
-  post-/pre-indexed) and what is still UNDEF.
+  byte/halfword immediate family LDRB/LDRH/STRB/STRH/LDRSB/LDRSH `.W`, the
+  load/store indexing forms — (register) offsets and T3 immediate
+  post-/pre-indexed — and the multiply/divide family MUL/MLA/MLS/UMULL/
+  SMULL/SDIV/UDIV) and what is still UNDEF.
 - Exception model (SVC/BKPT become real exceptions), NVIC, MPU.

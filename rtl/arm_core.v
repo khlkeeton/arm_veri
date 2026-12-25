@@ -29,8 +29,10 @@
 //     the ADD/SUB SP forms, and the data-processing (plain binary immediate)
 //     ADDW/SUBW plus the 32-bit ADR, and the load/store indexing forms —
 //     the 32-bit (register) offsets (Rm LSL #0-3) and the T3 immediate
-//     post-/pre-indexed and negative-offset forms with base writeback;
-//     every other 32-bit encoding halts UNDEFINED until a later step.
+//     post-/pre-indexed and negative-offset forms with base writeback,
+//     and the multiply/divide family — MUL (T2 redirect), MLA/MLS,
+//     UMULL/SMULL and SDIV/UDIV; every other 32-bit encoding halts
+//     UNDEFINED until a later step.
 //   * IT blocks: full ITSTATE semantics; B<cond> uses its own condition field,
 //     every other instruction in a block uses IT[7:4] (CurrentCond(), §A7.3.1).
 //   * Reset: architectural vector fetch — SP from 0x00000000, PC from
@@ -298,6 +300,12 @@ module arm_core (
     reg  [31:0] d_imm;            // immediate operand (zero/sign extended)
     reg  [3:0]  d_rm;             // shift-amount / offset register (shift_reg)
     reg  [3:0]  d_mul_a, d_mul_b; // multiplier operand register indices
+    reg  [2:0]  d_mul_mode;       // step 9: 000 MUL low word, 001 MLA,
+                                  //   010 MLS, 011 UMULL, 100 SDIV,
+                                  //   101 UDIV, 110 SMULL (UMULL/SMULL
+                                  //   write the RdLo/RdHi pair)
+    reg  [3:0]  d_mul_ra;         // MLA/MLS addend register (Ra)
+    reg  [3:0]  d_mul_rdhi;       // UMULL/SMULL RdHi
     reg  [3:0]  d_alu_op;
     reg  [1:0]  d_stype;          // shifter type (00 LSL,01 LSR,10 ASR,11 ROR)
     reg  [4:0]  d_simm;           // immediate shift amount
@@ -383,9 +391,38 @@ module arm_core (
     wire [31:0] rm_data = (d_rm == 4'd15) ? (regs[15] + 32'd2) : regs[d_rm];
 
     // Multiplier: combinational 32x32 -> low 32 bits (Phase-3 choice).
+    // Step 9 adds the 64-bit products (UMULL unsigned, SMULL sign-
+    // extended signed — the LOW word is identical either way, the high
+    // word is not) and a combinational divider for SDIV/UDIV.  The whole
+    // family never writes flags.
     wire [31:0] mul_a = regs[d_mul_a];
     wire [31:0] mul_b = regs[d_mul_b];
-    wire [31:0] mul_result = mul_a * mul_b;
+    wire [63:0] mul_prod64 = {32'd0, mul_a} * {32'd0, mul_b};
+    wire signed [63:0] smul_prod64 =
+        $signed({{32{mul_a[31]}}, mul_a}) *
+        $signed({{32{mul_b[31]}}, mul_b});
+    wire [31:0] mul_addend = regs[d_mul_ra];
+    // SDIV: RoundTowardsZero of the signed quotient.  The division lives
+    // in its own signed wire — inside the mixed-sign ternary below the
+    // expression context would coerce it back to unsigned.  Divisor 0
+    // gives 0 (no trap); 0x80000000 / -1 wraps to 0x80000000 per the
+    // spec note.
+    wire        div_zero = (mul_b == 32'd0);
+    wire        div_ovf  = (mul_a == 32'h8000_0000) &&
+                           (mul_b == 32'hFFFF_FFFF);
+    wire signed [31:0] div_a_s = mul_a;
+    wire signed [31:0] div_b_s = mul_b;
+    wire signed [31:0] div_q_s_raw = div_a_s / div_b_s;
+    wire [31:0] div_q_s  = div_zero ? 32'd0 :
+                           div_ovf  ? 32'h8000_0000 :
+                                      div_q_s_raw;
+    wire [31:0] div_q_u  = div_zero ? 32'd0 : (mul_a / mul_b);
+    wire [31:0] mul_result =
+        (d_mul_mode == 3'd1) ? (mul_prod64[31:0] + mul_addend) : // MLA
+        (d_mul_mode == 3'd2) ? (mul_addend - mul_prod64[31:0]) : // MLS
+        (d_mul_mode == 3'd4) ? div_q_s :                         // SDIV
+        (d_mul_mode == 3'd5) ? div_q_u :                         // UDIV
+                               mul_prod64[31:0];                 // MUL/pair lo
 
     // Extend / byte-reverse results (operand = rb_data = Rm).
     wire [31:0] ext_sxtb  = {{24{rb_data[7]}},  rb_data[7:0]};
@@ -538,6 +575,9 @@ module arm_core (
         d_rm         = 4'd0;
         d_mul_a      = 4'd0;
         d_mul_b      = 4'd0;
+        d_mul_mode   = 3'd0;
+        d_mul_ra     = 4'd0;
+        d_mul_rdhi   = 4'd0;
         d_alu_op     = ALU_ADD;
         d_stype      = 2'b00;
         d_simm       = 5'd0;
@@ -1290,7 +1330,7 @@ module arm_core (
         //     UNDEFINED (P==0 && W==0) and 110 redirects to LDRBT (out of
         //     scope) -> UNDEF.  See docs/ENCODINGS.md.
         // Every other 32-bit encoding stays UNDEFINED until a later phase
-        // (SSAT/SBFX/BFI bit-field ops, LDM/STM, multiply/divide, ...).
+        // (SSAT/SBFX/BFI bit-field ops, LDM/STM .W, ...).
         // ====================================================================
         default: begin
             if (ir[15:11] == 5'b11101 && ir[10] == 1'b0) begin
@@ -1954,6 +1994,74 @@ module arm_core (
                     if (d_ls_wb && ir[3:0] == ir2[15:12])
                         cls = CLS_UNDEF;              // wback && n == t
                 end
+            end else if (ir[15:11] == 5'b11111 && ir[10:8] == 3'b011 &&
+                          (ir[7:4] == 4'b0000 || ir[7:4] == 4'b1000 ||
+                           ir[7:4] == 4'b1001 || ir[7:4] == 4'b1010 ||
+                           ir[7:4] == 4'b1011)) begin
+                // ---- step 9: 32-bit multiply/divide family ----
+                // hw1 = 11111 011 op Rn, op = ir[7:4]:
+                //   0000  MLA/MLS/MUL slot: hw2 = Ra Rd x Rm (x = ir2[7:4]):
+                //         x==0000 -> MLA (Ra==1111 redirects to MUL T2),
+                //         x==0001 -> MLS, anything else unallocated.
+                //   1000  SMULL / 1010 UMULL: hw2 = RdLo RdHi 0000 Rm —
+                //         64-bit product (the low word is sign-invariant,
+                //         the high word is not: SMULL sign-extends).
+                //   1001  SDIV / 1011 UDIV: hw2 = 1111 Rd 1111 Rm.
+                // None of the family writes flags (setflags=FALSE for
+                // MUL/MLA/MLS/UMULL/SMULL; SDIV/UDIV leave them alone).
+                // Every UNPREDICTABLE corner the spec pins down becomes
+                // UNDEF: d/n/m (and a for MLA/MLS) in {13,15}, dHi==dLo.
+                d_mul_a = ir[3:0];                    // Rn
+                d_mul_b = ir2[3:0];                   // Rm
+                d_res_cls = 3'd1;                     // mul_result
+                d_wr_en = 1'b1;
+                case (ir[7:4])
+                4'b0000: begin                        // MLA/MLS/MUL slot
+                    d_rd = ir2[11:8];
+                    d_mul_ra = ir2[15:12];
+                    case (ir2[7:4])
+                    4'b0000: begin                    // MLA slot
+                        if (ir2[15:12] == 4'd15)
+                            d_mul_mode = 3'd0;        // MUL redirect (T2)
+                        else begin
+                            d_mul_mode = 3'd1;        // MLA
+                            if (ir2[15:12] == 4'd13)
+                                cls = CLS_UNDEF;      // a == 13
+                        end
+                    end
+                    4'b0001: begin                    // MLS
+                        d_mul_mode = 3'd2;
+                        if (ir2[15:12] == 4'd13 || ir2[15:12] == 4'd15)
+                            cls = CLS_UNDEF;          // a IN {13,15}
+                    end
+                    default: cls = CLS_UNDEF;         // unallocated x
+                    endcase
+                    if (d_rd == 4'd13 || d_rd == 4'd15 ||
+                        ir[3:0] == 4'd13 || ir[3:0] == 4'd15 ||
+                        ir2[3:0] == 4'd13 || ir2[3:0] == 4'd15)
+                        cls = CLS_UNDEF;              // d/n/m corners
+                end
+                4'b1000, 4'b1010: begin               // SMULL / UMULL
+                    d_rd       = ir2[15:12];          // RdLo
+                    d_mul_rdhi = ir2[11:8];           // RdHi
+                    d_mul_mode = (ir[7:4] == 4'b1000) ? 3'd6 : 3'd3;
+                    if (d_rd == 4'd13 || d_rd == 4'd15 ||
+                        d_mul_rdhi == 4'd13 || d_mul_rdhi == 4'd15 ||
+                        ir[3:0] == 4'd13 || ir[3:0] == 4'd15 ||
+                        ir2[3:0] == 4'd13 || ir2[3:0] == 4'd15)
+                        cls = CLS_UNDEF;              // dLo/dHi/n/m
+                    else if (d_mul_rdhi == d_rd)
+                        cls = CLS_UNDEF;              // dHi == dLo
+                end
+                default: begin                        // SDIV / UDIV
+                    d_rd       = ir2[11:8];
+                    d_mul_mode = (ir[7:4] == 4'b1001) ? 3'd4 : 3'd5;
+                    if (d_rd == 4'd13 || d_rd == 4'd15 ||
+                        ir[3:0] == 4'd13 || ir[3:0] == 4'd15 ||
+                        ir2[3:0] == 4'd13 || ir2[3:0] == 4'd15)
+                        cls = CLS_UNDEF;              // d/n/m
+                end
+                endcase
             end else begin
                 cls = CLS_UNDEF;
             end
@@ -2188,8 +2296,16 @@ module arm_core (
                             if (d_pc_write) begin
                                 regs[15] <= {exec_result[31:1], 1'b0}; // ALUWritePC
                                 was32_r <= 1'b0;   // PC redirected
-                            end else
+                            end else begin
                                 regs[d_rd] <= exec_result;
+                                // UMULL/SMULL write the pair: RdHi gets the
+                                // upper product word (dHi != dLo is UNDEF'd
+                                // at decode, so the writes never collide).
+                                if (d_mul_mode == 3'd3 || d_mul_mode == 3'd6)
+                                    regs[d_mul_rdhi] <=
+                                        (d_mul_mode == 3'd6) ? smul_prod64[63:32]
+                                                             : mul_prod64[63:32];
+                            end
                         end
                         if (d_setflags && !d_pc_write) begin
                             if (d_wN) n_flag <= exec_result[31];
