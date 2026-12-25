@@ -21,9 +21,10 @@
 //     32-bit unconditional B/BL .W (Phase 5).
 //   * 32-bit Thumb-2 (.W, Phase 5, partial): MOVW/MOVT, LDR (literal) .W,
 //     LDR/STR (immediate) .W (incl. the SP-relative Rn==13 form), the
-//     data-processing (modified immediate) family — AND/BIC/ORR/ORN/EOR/
-//     ADD/ADC/SBC/SUB/RSB with the MOV/MVN/TST/TEQ/CMN/CMP aliases and the
-//     ADD/SUB SP forms — and the data-processing (plain binary immediate)
+//     data-processing (shifted register) family — AND/BIC/ORR/ORN/EOR/
+//     ADD/ADC/SBC/SUB/RSB with the TST/TEQ/CMP/CMN and MOV/MVN aliases —
+//     the data-processing (modified immediate) family with its aliases and
+//     the ADD/SUB SP forms, and the data-processing (plain binary immediate)
 //     ADDW/SUBW plus the 32-bit ADR; every other 32-bit encoding halts
 //     UNDEFINED until a later step.
 //   * IT blocks: full ITSTATE semantics; B<cond> uses its own condition field,
@@ -135,7 +136,8 @@ module arm_core (
     // ---- ALU op codes (match arm_alu.v localparams) ----
     localparam [3:0] ALU_AND = 4'd0, ALU_EOR = 4'd1, ALU_SUB = 4'd2,
                      ALU_RSB = 4'd3, ALU_ADD = 4'd4, ALU_ADC = 4'd5,
-                     ALU_SBC = 4'd6, ALU_ORR = 4'd7, ALU_BIC = 4'd8;
+                     ALU_SBC = 4'd6, ALU_ORR = 4'd7, ALU_BIC = 4'd8,
+                     ALU_ORN = 4'd9;
 
     // =========================================================================
     // Register file (R0-R15). R15 is the PC. A read of R15 as an operand sees
@@ -255,6 +257,33 @@ module arm_core (
     // (Align(PC,4) base).  The T4 forms carry NO S bit: no flags, no IT
     // restrictions.
     wire [31:0] pb_imm32 = {20'd0, ir[10], ir2[14:12], ir2[7:0]};
+
+    // 32-bit data processing (shifted register) (DDI0403E.e A5.3.1 Table
+    // A5-22).  hw1 = 11101 0 op[4:0] S Rn, hw2 = 0 imm3 Rd imm2 type Rm;
+    // operand1 = Rn, operand2 = Shift(Rm, type, imm3:imm2) through the ALU
+    // shifter (shift_n = imm3:imm2, shift_t = type).  Ten ops are allocated
+    // (AND BIC ORR ORN EOR ADD ADC SBC SUB RSB); op 0110 is the v7E-M PKHBT
+    // (out of scope) and every other op stays UNDEFINED.  Aliases/redirects
+    // share the shell (same bits, different semantics):
+    //   AND/EOR with Rd==1111&&S -> TST / TEQ (flags only, result discarded)
+    //   ADD/SUB with Rd==1111&&S -> CMN / CMP (flags only, result discarded)
+    //   ORR/ORN with Rn==1111   -> MOV / MVN; the shell honours the shift
+    //     field (gas: mov.w r0,r1,lsl #5 = ea4f 1041), so operand1 is fed
+    //     zero and the ALU computes 0|shifted / 0|~shifted.  Carry-out is
+    //     the shifter carry; for the only gas-encodable movs.w form (LSL #0)
+    //     that passes C through, matching the MOV section's "C unchanged".
+    //   ADD/SUB with Rn==1101   -> ADD/SUB (SP +- register): Rd==13 requires
+    //     LSL with shift <= 3 (gas rejects anything else).
+    wire [4:0] sr_op    = ir[9:5];
+    wire       sr_S     = ir[4];
+    wire [3:0] sr_Rn    = ir[3:0];
+    wire [3:0] sr_Rd    = ir2[11:8];
+    wire [3:0] sr_Rm    = ir2[3:0];
+    wire [1:0] sr_type  = ir2[5:4];
+    wire [4:0] sr_imm5  = {ir2[14:12], ir2[7:6]};
+    // SP-form corner: Rd==13 requires LSL (type 00) with amount <= 3.
+    wire       sr_sp_bad = (sr_Rd == 4'd13) &&
+                           (sr_type != 2'b00 || sr_imm5 > 5'd3);
 
     // ---- decoded ALU / operand control (combinational, from ir) ----
     reg  [2:0]  cls;              // instruction class
@@ -1202,6 +1231,10 @@ module arm_core (
         // 11101..11111 — 32-bit (.W) encodings (DDI0403E.e §A5.3)
         //
         // Phase 5 decodes so far:
+        //   * data processing (shifted register) — ir[15:11]==11101 with
+        //     ir[10]==0: the ten Table A5-22 ops (AND BIC ORR ORN EOR ADD
+        //     ADC SBC SUB RSB) plus the TST/TEQ/CMP/CMN and MOV/MVN aliases
+        //     and the ADD/SUB SP forms
         //   * unconditional B/BL .W — "Branches and miscellaneous control"
         //     group (ir[15:11]==11110, branch sub-class flagged by ir2[15])
         //   * MOVW (MOV immediate T3) / MOVT — ir[15:11]==11110 with
@@ -1224,7 +1257,202 @@ module arm_core (
         // (SSAT/SBFX/BFI bit-field ops, LDM/STM, multiply/divide, ...).
         // ====================================================================
         default: begin
-            if (ir[15:11] == 5'b11110 && ir2[15] == 1'b1) begin
+            if (ir[15:11] == 5'b11101 && ir[10] == 1'b0) begin
+                // ---- data processing (shifted register), Table A5-22 ----
+                // operand1 = Rn, operand2 = Shift(Rm, type, imm3:imm2) through
+                // the ALU shifter.  Alias redirects and the UNPREDICTABLE
+                // register corners follow Table A5-22 and the per-instruction
+                // preambles (every rule cross-checked against
+                // arm-none-eabi-as; see docs/ENCODINGS.md).  The 32-bit forms
+                // honour S unconditionally (no InITBlock() rule in their
+                // preambles), same convention as the modified immediate arm.
+                cls     = CLS_ALU;
+                rd_a    = sr_Rn;                    // operand1 = Rn
+                rd_b    = sr_Rm;                    // operand2 = Rm (shifted)
+                d_rd    = sr_Rd;                    // aliases: d_wr_en gates
+                d_stype = sr_type;
+                d_simm  = sr_imm5;
+                case (sr_op)
+                5'b10000: begin // AND;  TST when Rd==15 && S
+                    d_alu_op = ALU_AND;
+                    if (sr_Rd == 4'd15 && sr_S) begin   // TST: flags only
+                        d_setflags = 1'b1;
+                        d_wN = 1'b1; d_wZ = 1'b1; d_wC = 1'b1;  // V unchanged
+                        if (sr_Rn == 4'd13 || sr_Rn == 4'd15 ||
+                            sr_Rm == 4'd13 || sr_Rm == 4'd15)
+                            cls = CLS_UNDEF;
+                    end else begin
+                        d_wr_en    = 1'b1;
+                        d_setflags = sr_S;
+                        d_wN = sr_S; d_wZ = sr_S; d_wC = sr_S;  // V unchanged
+                        if (sr_Rd == 4'd13 || (sr_Rd == 4'd15 && !sr_S) ||
+                            sr_Rn == 4'd13 || sr_Rn == 4'd15 ||
+                            sr_Rm == 4'd13 || sr_Rm == 4'd15)
+                            cls = CLS_UNDEF;
+                    end
+                end
+                5'b10001: begin // BIC (no redirects: d/n/m in {13,15} -> UNDEF)
+                    d_alu_op   = ALU_BIC;
+                    d_wr_en    = 1'b1;
+                    d_setflags = sr_S;
+                    d_wN = sr_S; d_wZ = sr_S; d_wC = sr_S;  // V unchanged
+                    if (sr_Rd == 4'd13 || sr_Rd == 4'd15 ||
+                        sr_Rn == 4'd13 || sr_Rn == 4'd15 ||
+                        sr_Rm == 4'd13 || sr_Rm == 4'd15)
+                        cls = CLS_UNDEF;
+                end
+                5'b10010: begin // ORR;  MOV when Rn==15
+                    if (sr_Rn == 4'd15) begin               // MOV shell
+                        d_op1_sel  = 2'd1;                  // 0 | shifted
+                        d_alu_op   = ALU_ORR;
+                        d_wr_en    = 1'b1;
+                        d_setflags = sr_S;
+                        d_wN = sr_S; d_wZ = sr_S; d_wC = sr_S;  // V unchanged
+                        if (sr_S) begin
+                            // S==1: d or m in {13,15} is UNPREDICTABLE
+                            if (sr_Rd == 4'd13 || sr_Rd == 4'd15 ||
+                                sr_Rm == 4'd13 || sr_Rm == 4'd15)
+                                cls = CLS_UNDEF;
+                        end else begin
+                            // S==0: d==15, m==15 or d==m==13 UNPREDICTABLE;
+                            // d==13 with m!=13 (and vice versa) are legal.
+                            if (sr_Rd == 4'd15 || sr_Rm == 4'd15 ||
+                                (sr_Rd == 4'd13 && sr_Rm == 4'd13))
+                                cls = CLS_UNDEF;
+                        end
+                    end else begin
+                        d_alu_op   = ALU_ORR;
+                        d_wr_en    = 1'b1;
+                        d_setflags = sr_S;
+                        d_wN = sr_S; d_wZ = sr_S; d_wC = sr_S;  // V unchanged
+                        if (sr_Rd == 4'd13 || sr_Rd == 4'd15 ||
+                            sr_Rn == 4'd13 ||
+                            sr_Rm == 4'd13 || sr_Rm == 4'd15)
+                            cls = CLS_UNDEF;
+                    end
+                end
+                5'b10011: begin // ORN;  MVN when Rn==15
+                    if (sr_Rn == 4'd15) begin               // MVN shell
+                        d_op1_sel  = 2'd1;                  // 0 | ~shifted
+                        d_alu_op   = ALU_ORN;
+                        d_wr_en    = 1'b1;
+                        d_setflags = sr_S;
+                        d_wN = sr_S; d_wZ = sr_S; d_wC = sr_S;  // V unchanged
+                        if (sr_Rd == 4'd13 || sr_Rd == 4'd15 ||
+                            sr_Rm == 4'd13 || sr_Rm == 4'd15)
+                            cls = CLS_UNDEF;
+                    end else begin
+                        d_alu_op   = ALU_ORN;
+                        d_wr_en    = 1'b1;
+                        d_setflags = sr_S;
+                        d_wN = sr_S; d_wZ = sr_S; d_wC = sr_S;  // V unchanged
+                        if (sr_Rd == 4'd13 || sr_Rd == 4'd15 ||
+                            sr_Rn == 4'd13 ||
+                            sr_Rm == 4'd13 || sr_Rm == 4'd15)
+                            cls = CLS_UNDEF;
+                    end
+                end
+                5'b10100: begin // EOR;  TEQ when Rd==15 && S
+                    d_alu_op = ALU_EOR;
+                    if (sr_Rd == 4'd15 && sr_S) begin   // TEQ: flags only
+                        d_setflags = 1'b1;
+                        d_wN = 1'b1; d_wZ = 1'b1; d_wC = 1'b1;  // V unchanged
+                        if (sr_Rn == 4'd13 || sr_Rn == 4'd15 ||
+                            sr_Rm == 4'd13 || sr_Rm == 4'd15)
+                            cls = CLS_UNDEF;
+                    end else begin
+                        d_wr_en    = 1'b1;
+                        d_setflags = sr_S;
+                        d_wN = sr_S; d_wZ = sr_S; d_wC = sr_S;  // V unchanged
+                        if (sr_Rd == 4'd13 || (sr_Rd == 4'd15 && !sr_S) ||
+                            sr_Rn == 4'd13 || sr_Rn == 4'd15 ||
+                            sr_Rm == 4'd13 || sr_Rm == 4'd15)
+                            cls = CLS_UNDEF;
+                    end
+                end
+                5'b11000: begin // ADD;  CMN when Rd==15 && S;  SP form Rn==13
+                    d_alu_op = ALU_ADD;
+                    if (sr_Rd == 4'd15 && sr_S) begin   // CMN: flags only
+                        d_setflags = 1'b1;
+                        d_wN = 1'b1; d_wZ = 1'b1; d_wC = 1'b1; d_wV = 1'b1;
+                        if (sr_Rn == 4'd15 ||
+                            sr_Rm == 4'd13 || sr_Rm == 4'd15)
+                            cls = CLS_UNDEF;
+                    end else if (sr_Rn == 4'd13) begin  // ADD (SP plus register)
+                        d_wr_en    = 1'b1;
+                        d_setflags = sr_S;
+                        d_wN = sr_S; d_wZ = sr_S; d_wC = sr_S; d_wV = sr_S;
+                        if (sr_sp_bad || (sr_Rd == 4'd15 && !sr_S) ||
+                            sr_Rm == 4'd13 || sr_Rm == 4'd15)
+                            cls = CLS_UNDEF;
+                    end else begin                      // ADD (register)
+                        d_wr_en    = 1'b1;
+                        d_setflags = sr_S;
+                        d_wN = sr_S; d_wZ = sr_S; d_wC = sr_S; d_wV = sr_S;
+                        if (sr_Rd == 4'd13 || (sr_Rd == 4'd15 && !sr_S) ||
+                            sr_Rn == 4'd15 ||
+                            sr_Rm == 4'd13 || sr_Rm == 4'd15)
+                            cls = CLS_UNDEF;
+                    end
+                end
+                5'b11010: begin // ADC (no redirects: d/n/m in {13,15} -> UNDEF)
+                    d_alu_op   = ALU_ADC;
+                    d_wr_en    = 1'b1;
+                    d_setflags = sr_S;
+                    d_wN = sr_S; d_wZ = sr_S; d_wC = sr_S; d_wV = sr_S;
+                    if (sr_Rd == 4'd13 || sr_Rd == 4'd15 ||
+                        sr_Rn == 4'd13 || sr_Rn == 4'd15 ||
+                        sr_Rm == 4'd13 || sr_Rm == 4'd15)
+                        cls = CLS_UNDEF;
+                end
+                5'b11011: begin // SBC (no redirects: d/n/m in {13,15} -> UNDEF)
+                    d_alu_op   = ALU_SBC;
+                    d_wr_en    = 1'b1;
+                    d_setflags = sr_S;
+                    d_wN = sr_S; d_wZ = sr_S; d_wC = sr_S; d_wV = sr_S;
+                    if (sr_Rd == 4'd13 || sr_Rd == 4'd15 ||
+                        sr_Rn == 4'd13 || sr_Rn == 4'd15 ||
+                        sr_Rm == 4'd13 || sr_Rm == 4'd15)
+                        cls = CLS_UNDEF;
+                end
+                5'b11101: begin // SUB;  CMP when Rd==15 && S;  SP form Rn==13
+                    d_alu_op = ALU_SUB;
+                    if (sr_Rd == 4'd15 && sr_S) begin   // CMP: flags only
+                        d_setflags = 1'b1;
+                        d_wN = 1'b1; d_wZ = 1'b1; d_wC = 1'b1; d_wV = 1'b1;
+                        if (sr_Rn == 4'd15 ||
+                            sr_Rm == 4'd13 || sr_Rm == 4'd15)
+                            cls = CLS_UNDEF;
+                    end else if (sr_Rn == 4'd13) begin  // SUB (SP minus register)
+                        d_wr_en    = 1'b1;
+                        d_setflags = sr_S;
+                        d_wN = sr_S; d_wZ = sr_S; d_wC = sr_S; d_wV = sr_S;
+                        if (sr_sp_bad || (sr_Rd == 4'd15 && !sr_S) ||
+                            sr_Rm == 4'd13 || sr_Rm == 4'd15)
+                            cls = CLS_UNDEF;
+                    end else begin                      // SUB (register)
+                        d_wr_en    = 1'b1;
+                        d_setflags = sr_S;
+                        d_wN = sr_S; d_wZ = sr_S; d_wC = sr_S; d_wV = sr_S;
+                        if (sr_Rd == 4'd13 || (sr_Rd == 4'd15 && !sr_S) ||
+                            sr_Rn == 4'd15 ||
+                            sr_Rm == 4'd13 || sr_Rm == 4'd15)
+                            cls = CLS_UNDEF;
+                    end
+                end
+                5'b11110: begin // RSB (no redirects: d/n/m in {13,15} -> UNDEF)
+                    d_alu_op   = ALU_RSB;
+                    d_wr_en    = 1'b1;
+                    d_setflags = sr_S;
+                    d_wN = sr_S; d_wZ = sr_S; d_wC = sr_S; d_wV = sr_S;
+                    if (sr_Rd == 4'd13 || sr_Rd == 4'd15 ||
+                        sr_Rn == 4'd13 || sr_Rn == 4'd15 ||
+                        sr_Rm == 4'd13 || sr_Rm == 4'd15)
+                        cls = CLS_UNDEF;
+                end
+                default: cls = CLS_UNDEF;  // unallocated ops (incl. v7E-M PKHBT)
+                endcase
+            end else if (ir[15:11] == 5'b11110 && ir2[15] == 1'b1) begin
                 // B .W: ir2[14]==0.  BL .W: ir2[14]==1.  (MSR/MRS/hints/UDF
                 // share this group but are not decoded yet and are absent from
                 // phase-5 tests.)  B/BL .W is UNPREDICTABLE inside a non-last

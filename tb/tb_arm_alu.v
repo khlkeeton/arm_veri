@@ -57,6 +57,7 @@ module tb_arm_alu;
     localparam ALU_SBC = 4'd6;
     localparam ALU_ORR = 4'd7;
     localparam ALU_BIC = 4'd8;
+    localparam ALU_ORN = 4'd9;
 
     integer errors  = 0;
     integer checks  = 0;
@@ -207,6 +208,7 @@ module tb_arm_alu;
                 ALU_EOR: begin ref_result = a ^ op2s;      ref_carry = sh_carry; ref_ovf = 1'b0; end
                 ALU_ORR: begin ref_result = a | op2s;      ref_carry = sh_carry; ref_ovf = 1'b0; end
                 ALU_BIC: begin ref_result = a & ~op2s;     ref_carry = sh_carry; ref_ovf = 1'b0; end
+                ALU_ORN: begin ref_result = a | ~op2s;     ref_carry = sh_carry; ref_ovf = 1'b0; end
                 ALU_ADD: begin
                     awc = ref_awc(a, op2s, 1'b0);
                     {ref_ovf, ref_carry, ref_result} = awc;
@@ -398,6 +400,12 @@ module tb_arm_alu;
              32'hFFFF0000, 1'b0, 1'bx);
         spot(32'hF0F0F0F0, 32'h0FF00FF0, 2'b00, 5'd0, 32'd0, 1'b0, 1'b0, ALU_ORR,
              32'hFFF0FFF0, 1'b0, 1'bx);
+        spot(32'hF0F0F0F0, 32'h0FF00FF0, 2'b00, 5'd0, 32'd0, 1'b0, 1'b0, ALU_ORN,
+             32'hF0FFF0FF, 1'b0, 1'bx);                          // a | ~b
+        spot(32'hAAAAAAAA, 32'h0000FFFF, 2'b00, 5'd0, 32'd0, 1'b0, 1'b1, ALU_ORN,
+             32'hFFFFAAAA, 1'b1, 1'bx);                          // LSL #0 C pass-through
+        spot(32'h00000000, 32'h80000001, 2'b01, 5'd1, 32'd0, 1'b0, 1'b0, ALU_ORN,
+             32'hBFFFFFFF, 1'b1, 1'bx);                          // ~(x LSR #1)
 
         // --- sweep 1: shifter, immediate mode, all types x all amounts ---
         for (pi = 0; pi < 8; pi = pi + 1)
@@ -418,7 +426,7 @@ module tb_arm_alu;
         // --- sweep 3: all ALU ops x operand patterns, unshifted ---
         for (pi = 0; pi < 8; pi = pi + 1)
             for (qi = 0; qi < 8; qi = qi + 1)
-                for (oi = 0; oi < 9; oi = oi + 1)
+                for (oi = 0; oi < 10; oi = oi + 1)
                     for (ci = 0; ci < 2; ci = ci + 1)
                         do_check(pats[pi], pats[qi], 2'b00, 5'd0, 32'd0, 1'b0,
                                  ci, oi);
@@ -426,7 +434,7 @@ module tb_arm_alu;
         // --- sweep 4: constrained random over the whole input space ---
         for (k = 0; k < 20000; k = k + 1)
             do_check($random, $random, $random, $random, $random, $random,
-                     $random, {$random} % 9);
+                     $random, {$random} % 10);
 
         $display("tb_arm_alu: %0d checks, %0d errors", checks, errors);
         if (errors == 0)

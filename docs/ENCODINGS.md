@@ -258,7 +258,9 @@ sub-class flagged by `ir2[15]=1`), **MOVW/MOVT** (`ir[15:11]=11110`,
 (`ir[15:11]=11110`, `ir[10]=i`, `ir[9:5]` = one of the ten Table A5-10 ops),
 **data processing (plain binary immediate)** (`ir[15:11]=11110`, `ir[9]=1`,
 `ir[8:4]` = 00000 ADDW / 01010 SUBW, with `Rn==1111` redirecting to the 32-bit
-ADR), **LDR (literal) `.W`** (`ir[15:11]=11111`,
+ADR), **data processing (shifted register)** (`ir[15:11]=11101`, `ir[10:9]=01`,
+`ir[8:4]` = one of the ten Table A5-22 ops, `ir[4]`=S — see below),
+**LDR (literal) `.W`** (`ir[15:11]=11111`,
 `ir[10:8]=000`, `ir[7]=U`, `ir[6:4]=101`, `ir[3:0]=1111`), and **LDR/STR
 (immediate) `.W`** (`ir[15:11]=11111`, `ir[10:8]=000`, `ir[7:4]=1101` LDR /
 `1100` STR, `ir[3:0]=Rn`). Every other 32-bit encoding stays UNDEFINED.
@@ -550,19 +552,151 @@ gas prefers the modified-immediate form whenever the constant is
 modified-representable, so the plain-binary form appears only for non-modified
 constants (or with the explicit `addw`/`subw` spelling).
 
+### Data processing (shifted register) — Table A5-22  (phase 5 step 6)
+
+The `11101` group (A5-9: `op1=01`, `op2=01xxxxx`): ten ops over a register
+operand that passes through the barrel shifter, plus the MOV/MVN/TST/TEQ/
+CMP/CMN aliases and the ADD/SUB SP forms. This is the first class decoded
+under `ir[15:11]=11101`; the decode arm gates on `ir[10]=0` and every
+allocated op additionally has `ir[9]=1` (op = `ir[9:5]` = `1:ir[8:4]`). The
+`ir[9]=0` sub-spaces of the same group — LDM/STM `.W` (`op2=00xx0xx`) and
+load/store-dual/table-branch (`00xx1xx`) — therefore force `op < 10000` and
+fall through to UNDEF (both still undecoded).
+
+```
+ir  (hw1): 11101 0 op[4:0] S Rn[3:0]     ir[15:11]=11101, ir[10]=0 fixed,
+                                          ir[9:5]=op, ir[4]=S, ir[3:0]=Rn
+ir2 (hw2): 0 imm3[2:0] Rd[3:0] imm2[1:0] type[1:0] Rm[3:0]
+                                          hw2[15] fixed 0, Rd = hw2[11:8],
+                                          Rm = hw2[3:0]
+shift_n = imm3:imm2 = ir2[14:12]:ir2[7:6]   DecodeImmShift input
+shift_t = type     = ir2[5:4]
+```
+
+operand2 = `Shift(Rm, type, n)` through the ALU shifter; operand1 = Rn
+unshifted. The shift decodes with **DecodeImmShift** (§A7.4.2) — the same
+helper as the 16-bit immediate-shift group: `type=00` LSL (n = imm5), `01` LSR
+/ `10` ASR with **imm5==0 → n=32** (`lsr #0`/`asr #0` really do shift: result
+0 / sign-fill), `11` ROR with imm5==0 → **RRX** (rotate-right-extended through
+C, n=1). LSL with n=0 is a passthrough that carries APSR.C through.
+
+**Allocated `op` (hw1[9:5])** — the same ten ops as the modified-immediate
+class. `S=1` sets flags; the 32-bit forms honour S unconditionally (no
+`InITBlock()` rule in their preambles — Table A5-22 "Variant: All"):
+
+| op | instruction | Rd = | flags when S=1 |
+|----|-------------|------|----------------|
+| `10000` | AND | `Rn & shifted` | N/Z/C, V unchanged |
+| `10001` | BIC | `Rn & ~shifted` | N/Z/C, V unchanged |
+| `10010` | ORR | `Rn \| shifted` | N/Z/C, V unchanged |
+| `10011` | ORN | `Rn \| ~shifted` | N/Z/C, V unchanged |
+| `10100` | EOR | `Rn ^ shifted` | N/Z/C, V unchanged |
+| `11000` | ADD | `Rn + shifted` | all four (AddWithCarry) |
+| `11010` | ADC | `Rn + shifted + C` | all four |
+| `11011` | SBC | `Rn − shifted − NOT(C)` | all four |
+| `11101` | SUB | `Rn − shifted` | all four |
+| `11110` | RSB | `shifted − Rn` | all four |
+
+`op ∈ {0101, 0111, 1001, 1100, 1111}` is unallocated and `0110` is PKHBT
+(Armv7E-M only, out of scope) — all UNDEF. ORN needed a dedicated ALU path:
+`ALU_ORN = 4'd9` in `rtl/arm_alu.v` (`Rd = op1 | ~op2_shifted`, carry =
+shifter carry, no overflow) — this class and the MVN shell reuse it.
+
+For the logical family C = the **shifter carry-out** (`Shift_C`): LSL #0
+passes APSR.C through, RRX carries out Rm[0], LSL/LSR/ASR/ROR carry out the
+last bit shifted out. **SBC** is `AddWithCarry(Rn, ~shifted, C)` — with APSR.C
+the *no-borrow* flag after a subtract this computes `Rn − shifted − 1 + C`,
+the multi-precision idiom (C=1: `sbcs r,r,r` → 0, Z=1, C=1).
+
+**Aliases & redirects** (tested in this order per op):
+
+| shell op | condition | becomes | effect |
+|----------|-----------|---------|--------|
+| ORR `10010` | `Rn==1111` | **MOV** | `Rd = shifted` — operand1 fed zero (`d_op1_sel=1`); the shell honours the shift field |
+| ORN `10011` | `Rn==1111` | **MVN** | `Rd = ~shifted` (ALU_ORN with operand1=0) |
+| AND `10000` | `Rd==1111 && S` | **TST** | flags only, result discarded |
+| EOR `10100` | `Rd==1111 && S` | **TEQ** | flags only |
+| ADD `11000` | `Rd==1111 && S` | **CMN** | flags only |
+| SUB `11101` | `Rd==1111 && S` | **CMP** | flags only |
+| ADD `11000` | `Rn==1101` (not CMN) | **ADD (SP + register)** | `Rd==13` requires LSL with n ≤ 3 |
+| SUB `11101` | `Rn==1101` (not CMP) | **SUB (SP − register)** | `Rd==13` requires LSL with n ≤ 3 |
+
+The compare/test redirect is tested before the SP form (so `cmn.w sp, ...` is
+a CMN with SP as the source), and the MOV/MVN shells before the ORR/ORN
+register forms. The shells *honour the shift field* — gas emits
+`mov.w r0, r1, lsl #5` as the ORR shell (`ea4f 1041`) — so the core feeds
+operand1 = zero and lets the ALU compute `0 | shifted` / `0 | ~shifted`.
+C = the shifter carry; for the gas-encodable unshifted `movs.w` that passes
+APSR.C through, matching the MOV section's "C unchanged".
+
+**UNDEF corners** (UNPREDICTABLE register combinations → UNDEF halt;
+`sp_bad` = `Rd==13 && (type != LSL || n > 3)`):
+
+| form | UNDEF when |
+|------|-----------|
+| AND / EOR (not TST/TEQ) | `Rd==13`, `Rd==15 && S==0`, `Rn∈{13,15}`, `Rm∈{13,15}` |
+| BIC / ADC / SBC / RSB | `Rd∈{13,15}` or `Rn∈{13,15}` or `Rm∈{13,15}` |
+| ORR / ORN (not shells) | `Rd∈{13,15}` or `Rn==13` or `Rm∈{13,15}` |
+| MOV shell (S=0) | `Rd==15` or `Rm==15` or `Rd==Rm==13` |
+| MOV shell (S=1) / MVN shell | `Rd∈{13,15}` or `Rm∈{13,15}` |
+| TST / TEQ | `Rn∈{13,15}` or `Rm∈{13,15}` |
+| CMN / CMP | `Rn==15` or `Rm∈{13,15}` (SP as source is legal) |
+| ADD / SUB (register form) | `Rd==13`, `Rd==15 && S==0`, `Rn==15`, `Rm∈{13,15}` |
+| ADD / SUB (SP form, Rn==13) | `sp_bad`, `Rd==15 && S==0`, `Rm∈{13,15}` |
+
+Verified bytes (gas 13.2; all from the built `coverage32` image — objdump
+drops the `.w` on orn/teq but the encodings are 32-bit):
+
+| instruction | bytes | note |
+|-------------|-------|------|
+| `and.w r2, r0, r1` | `ea00 0201` | op=10000, S=0 |
+| `bic.w r2, r0, r1` | `ea20 0201` | op=10001 |
+| `orr.w r2, r0, r1` | `ea40 0201` | op=10010 |
+| `orn r2, r0, r1` | `ea60 0201` | op=10011 |
+| `eor.w r2, r0, r1` | `ea80 0201` | op=10100 |
+| `adds.w r2, r1, r0` | `eb11 0200` | op=11000, S=1 |
+| `adcs.w r3, r0, r0` | `eb50 0300` | op=11010 |
+| `subs.w r3, r1, r2` | `ebb1 0302` | op=11101 |
+| `mov.w r2, r1, lsr #4` | `ea4f 1211` | ORR shell, Rn=15, honours shift |
+| `mvn.w r2, r1, lsl #28` | `ea6f 7201` | ORN shell |
+| `movs.w r2, r1` | `ea5f 0201` | MOV shell, S=1, unshifted |
+| `mvns.w r3, r1` | `ea7f 0301` | MVN shell, S=1 |
+| `tst.w r1, r1, lsr #4` | `ea11 1f11` | AND redirect, Rd=15, S=1 |
+| `teq r2, r2` | `ea92 0f02` | EOR redirect |
+| `cmp.w r1, r2, lsl #1` | `ebb1 0f42` | SUB redirect |
+| `cmn.w r1, r2, lsl #28` | `eb11 7f02` | ADD redirect |
+| `bic.w r2, r0, r1, lsr #8` | `ea20 2211` | imm3=001, imm2=00 → n=8 |
+| `eor.w r2, r0, r1, ror #4` | `ea80 1231` | imm2=01 → n=4 |
+| `orrs.w r2, r0, r0, rrx` | `ea50 0230` | type=11, n=0 → RRX |
+| `orrs.w r2, r0, r0, asr #31` | `ea50 72e0` | imm3=111, imm2=00 → n=31 |
+| `add.w r2, sp, r1, lsl #2` | `eb0d 0281` | SP form (Rn=13) |
+| `sub.w sp, sp, r1, lsl #2` | `ebad 0d81` | SP form, Rd=13 legal (LSL ≤ 3) |
+| `mov.w r0, sp` | `ea4f 000d` | MOV shell, Rm=13 |
+
+**gas notes** (verified): the S suffix goes *before* `.w` (`orrs.w`, not
+`orrws.w`); `ors.w` is not a mnemonic. gas rejects `movs.w rX, rY, lsr #N`
+("cannot honor width suffix") — a shifted `movs` must be hand-encoded or
+spelled `orrs`. gas rejects every UNDEF corner above (`add.w r13,r0,r1`,
+`movs.w r13,r0`, `mvn.w r0,sp`, `add.w sp,sp,r0,lsl #4`,
+`sub.w sp,sp,r0,lsr #1`, `tst.w r0,sp`, `cmn.w r0,pc`, `sub.w r0,pc,r1`,
+`orr.w r0,sp,r1`, `eor.w r15,r0,r1`) and accepts the legal corners
+(`mov.w r0,sp`, `mov.w r13,r12`, `mov.w lr,r1`, `cmn.w sp,r0,lsl #2`,
+`add.w r0,sp,r0,lsl #4`, `sub.w r11,sp,lr`) — the rejection list matches the
+spec UNDEF rules exactly.
+
 ### Still UNDEF in the 32-bit space (later phase-5 steps)
 
 Plain binary immediate ops other than ADDW/SUBW/ADR — SSAT/SSAT16, SBFX, BFI/
 BFC, USAT/USAT16 and the unallocated `ir[8:4]` values — the byte/halfword .W
 loads/stores (LDRB/STRH/LDRH `.W`, `ir[7:4]=1001/1010/1011`), LDM/STM (`.W`),
-data-processing (shifted register), multiply/divide, conditional `B<c>.W` (T3),
-MSR/MRS/hints/UDF (the rest of the branches-&-misc group). The decoder's
-`default` arm UNDEFs all of these.
+multiply/divide, conditional `B<c>.W` (T3), MSR/MRS/hints/UDF (the rest of
+the branches-&-misc group). The decoder's `default` arm UNDEFs all of these.
 
 ## Deferred (later phases)
 
 - Remaining 32-bit (`.W`) encodings — see "32-bit Thumb-2 encodings" above for
   what phase 5 decoded so far (unconditional B/BL `.W`, MOVW/MOVT, modified
-  immediate, plain binary immediate ADDW/SUBW + 32-bit ADR, LDR literal `.W`,
-  LDR/STR immediate `.W`) and what is still UNDEF.
+  immediate, plain binary immediate ADDW/SUBW + 32-bit ADR, data processing
+  (shifted register), LDR literal `.W`, LDR/STR immediate `.W`) and what is
+  still UNDEF.
 - Exception model (SVC/BKPT become real exceptions), NVIC, MPU.

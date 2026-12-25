@@ -11,6 +11,7 @@
 //
 // alu_op encoding:
 //   0 AND   1 EOR   2 SUB   3 RSB   4 ADD   5 ADC   6 SBC   7 ORR   8 BIC
+//   9 ORN  (Rd = Rn | ~Rm_shifted; needed by ORN (register) T2 / MVN T3)
 //
 // Carry/overflow outputs follow the spec rules:
 //   * logical ops (AND/EOR/ORR/BIC): carry_out = shifter carry
@@ -45,6 +46,7 @@ module arm_alu (
     localparam ALU_SBC = 4'd6;
     localparam ALU_ORR = 4'd7;
     localparam ALU_BIC = 4'd8;
+    localparam ALU_ORN = 4'd9;
 
     // ---- shifter -----------------------------------------------------------
     wire [31:0] op2_shifted;
@@ -96,7 +98,8 @@ module arm_alu (
         (alu_op == ALU_AND) ? (operand1 & op2_shifted) :
         (alu_op == ALU_EOR) ? (operand1 ^ op2_shifted) :
         (alu_op == ALU_ORR) ? (operand1 | op2_shifted) :
-                              (operand1 & ~op2_shifted);   // BIC
+        (alu_op == ALU_BIC) ? (operand1 & ~op2_shifted) :
+                              (operand1 | ~op2_shifted);   // ORN
 
     // ---- output mux ----------------------------------------------------------
     assign result = is_add || is_sub ? unsigned_sum[31:0] : logic_result;

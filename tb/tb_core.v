@@ -1137,6 +1137,419 @@ module tb_core;
                          16'h0000, 16'h0000, 2, HALT_UNDEF);
             run_hw_image("s42e ldrh.w",     16'hF8B1, 16'h0004, 16'h0000,
                          16'h0000, 16'h0000, 2, HALT_UNDEF);
+
+            // ---- Phase 5 step 6: data processing (shifted register),
+            //      Table A5-22 ----
+            // hw1 = 11101 0 op[4:0] S Rn; hw2 = 0 imm3 Rd imm2 type Rm;
+            // operand2 = Shift(Rm, type, imm3:imm2).  Aliases: Rd==15&&S ->
+            // TST/TEQ/CMP/CMN (flags only, result discarded); Rn==15 for
+            // ORR/ORN -> MOV/MVN (operand1 fed zero, the shell honours the
+            // shift field); Rn==13 for ADD/SUB -> the SP +- register forms
+            // (Rd==13 requires LSL <= 3).  Every byte pair below was
+            // verified against arm-none-eabi-as (docs/ENCODINGS.md).
+
+            // s43: the five logical ops (unshifted, no flags).  r0 =
+            //      0x0F0F0F0F and r2 = 0x00FF00FF come from a literal pool
+            //      (ldr at 0x08/0x0A -> 0x24/0x28).  svc sits at 0x20, right
+            //      after the last instruction, so execution never falls into
+            //      the pool (the pool words decode as shift immediates that
+            //      would clobber r7).
+            clear_sram;
+            clear_rom_head;
+            u_rom.mem[0] = 32'h2000_1000;
+            u_rom.mem[1] = 32'h0000_0009;
+            poke_hw(32'h08, 16'h4806);             // ldr r0,[pc,#24] -> 0x24
+            poke_hw(32'h0A, 16'h4A07);             // ldr r2,[pc,#28] -> 0x28
+            poke_hw(32'h0C, 16'hEA00); poke_hw(32'h0E, 16'h0302); // and.w r3,r0,r2
+            poke_hw(32'h10, 16'hEA40); poke_hw(32'h12, 16'h0402); // orr.w r4,r0,r2
+            poke_hw(32'h14, 16'hEA80); poke_hw(32'h16, 16'h0502); // eor.w r5,r0,r2
+            poke_hw(32'h18, 16'hEA20); poke_hw(32'h1A, 16'h0602); // bic.w r6,r0,r2
+            poke_hw(32'h1C, 16'hEA60); poke_hw(32'h1E, 16'h0702); // orn.w r7,r0,r2
+            poke_hw(32'h20, 16'hDF00);             // svc
+            u_rom.mem[9] = 32'h0F0F_0F0F;          // pool word at 0x24
+            u_rom.mem[10] = 32'h00FF_00FF;         // pool word at 0x28
+            do_reset;
+            run_to_halt(300, ok);
+            check(ok, "s43: no halt within cycle cap");
+            if (ok) begin
+                check(halt_cause === HALT_SVC, "s43: halt cause != SVC");
+                chk_reg(0, 32'h0F0F_0F0F, "s43 r0 via literal");
+                chk_reg(2, 32'h00FF_00FF, "s43 r2 via literal");
+                chk_reg(3, 32'h000F_000F, "s43 and.w");
+                chk_reg(4, 32'h0FFF_0FFF, "s43 orr.w");
+                chk_reg(5, 32'h0FF0_0FF0, "s43 eor.w");
+                chk_reg(6, 32'h0F00_0F00, "s43 bic.w");
+                chk_reg(7, 32'hFF0F_FF0F, "s43 orn.w");
+            end
+
+            // s44: all four shift types plus the edge amounts: lsl #31,
+            //      lsr/asr #31, ror #31 (on r2: bit31 wraps to bit0), rrx
+            //      (C=0 at reset), lsr/asr #0 (== #32 per DecodeImmShift)
+            //      and lsl #0 passthrough.  r1 = 1, r2 = 0x80000000 from the
+            //      pool (0x30/0x34); r0 = 0.
+            clear_sram;
+            clear_rom_head;
+            u_rom.mem[0] = 32'h2000_1000;
+            u_rom.mem[1] = 32'h0000_0009;
+            poke_hw(32'h08, 16'h4909);             // ldr r1,[pc,#36] -> 0x30
+            poke_hw(32'h0A, 16'h4A0A);             // ldr r2,[pc,#40] -> 0x34
+            poke_hw(32'h0C, 16'hEB00); poke_hw(32'h0E, 16'h73C1); // add.w r3,r0,r1,lsl #31
+            poke_hw(32'h10, 16'hEB00); poke_hw(32'h12, 16'h74D2); // add.w r4,r0,r2,lsr #31
+            poke_hw(32'h14, 16'hEB00); poke_hw(32'h16, 16'h75E2); // add.w r5,r0,r2,asr #31
+            poke_hw(32'h18, 16'hEB00); poke_hw(32'h1A, 16'h76F2); // add.w r6,r0,r2,ror #31
+            poke_hw(32'h1C, 16'hEB00); poke_hw(32'h1E, 16'h0731); // add.w r7,r0,r1,rrx
+            poke_hw(32'h20, 16'hEB00); poke_hw(32'h22, 16'h0812); // add.w r8,r0,r2,lsr #0
+            poke_hw(32'h24, 16'hEB00); poke_hw(32'h26, 16'h0922); // add.w r9,r0,r2,asr #0
+            poke_hw(32'h28, 16'hEB01); poke_hw(32'h2A, 16'h0A01); // add.w r10,r1,r1,lsl #0
+            poke_hw(32'h2C, 16'hDF00);             // svc
+            u_rom.mem[12] = 32'h0000_0001;         // pool word at 0x30
+            u_rom.mem[13] = 32'h8000_0000;         // pool word at 0x34
+            do_reset;
+            run_to_halt(300, ok);
+            check(ok, "s44: no halt within cycle cap");
+            if (ok) begin
+                check(halt_cause === HALT_SVC, "s44: halt cause != SVC");
+                chk_reg(1,  32'h0000_0001, "s44 r1 via literal");
+                chk_reg(2,  32'h8000_0000, "s44 r2 via literal");
+                chk_reg(3,  32'h8000_0000, "s44 lsl #31");
+                chk_reg(4,  32'h0000_0001, "s44 lsr #31");
+                chk_reg(5,  32'hFFFF_FFFF, "s44 asr #31");
+                chk_reg(6,  32'h0000_0001, "s44 ror #31 (bit31->bit0)");
+                chk_reg(7,  32'h0000_0000, "s44 rrx (C=0)");
+                chk_reg(8,  32'h0000_0000, "s44 lsr #0 == #32");
+                chk_reg(9,  32'hFFFF_FFFF, "s44 asr #0 == #32");
+                chk_reg(10, 32'h0000_0002, "s44 lsl #0 passthrough");
+            end
+
+            // s45: flag-setting forms (AddWithCarry for the arithmetic ops,
+            //      shifter carry for the logical ones, V unchanged).  Each
+            //      sub-run ends at svc so the final flag state is observable.
+            //      Note SBC subtracts ~C (CPSR.C is the no-borrow flag after
+            //      a subtract): with C=1 set up by adds, sbcs 0,0,0 -> 0.
+            // s45a: adds carry-out: 0xFFFFFFFF + 0xFFFFFFFF = 0xFFFFFFFE,
+            //       N=1 Z=0 C=1 V=0.
+            clear_sram;
+            clear_rom_head;
+            u_rom.mem[0] = 32'h2000_1000;
+            u_rom.mem[1] = 32'h0000_0009;
+            poke_hw(32'h08, 16'hF64F); poke_hw(32'h0A, 16'h71FF); // movw r1,#0xFFFF
+            poke_hw(32'h0C, 16'hF6CF); poke_hw(32'h0E, 16'h71FF); // movt r1,#0xFFFF
+            poke_hw(32'h10, 16'hEB11); poke_hw(32'h12, 16'h0201); // adds.w r2,r1,r1
+            poke_hw(32'h14, 16'hDF00);             // svc
+            do_reset;
+            run_to_halt(300, ok);
+            check(ok, "s45a: no halt within cycle cap");
+            if (ok) begin
+                check(halt_cause === HALT_SVC, "s45a: halt cause != SVC");
+                chk_reg(2, 32'hFFFF_FFFE, "s45a adds.w result");
+                check(u_core.n_flag === 1'b1 && u_core.z_flag === 1'b0 &&
+                      u_core.c_flag === 1'b1 && u_core.v_flag === 1'b0,
+                      "s45a adds flags N=1 Z=0 C=1 V=0");
+            end
+
+            // s45b: subs borrow: 1 - 2 = 0xFFFFFFFF, N=1 Z=0 C=0 V=0.
+            clear_rom_head;
+            u_rom.mem[0] = 32'h2000_1000;
+            u_rom.mem[1] = 32'h0000_0009;
+            poke_hw(32'h08, 16'hF240); poke_hw(32'h0A, 16'h0101); // movw r1,#1
+            poke_hw(32'h0C, 16'hF240); poke_hw(32'h0E, 16'h0202); // movw r2,#2
+            poke_hw(32'h10, 16'hEBB1); poke_hw(32'h12, 16'h0302); // subs.w r3,r1,r2
+            poke_hw(32'h14, 16'hDF00);             // svc
+            do_reset;
+            run_to_halt(300, ok);
+            check(ok, "s45b: no halt within cycle cap");
+            if (ok) begin
+                check(halt_cause === HALT_SVC, "s45b: halt cause != SVC");
+                chk_reg(3, 32'hFFFF_FFFF, "s45b subs.w result");
+                check(u_core.n_flag === 1'b1 && u_core.z_flag === 1'b0 &&
+                      u_core.c_flag === 1'b0 && u_core.v_flag === 1'b0,
+                      "s45b subs flags N=1 Z=0 C=0 V=0");
+            end
+
+            // s45c: adds signed overflow: 0x7FFFFFFF + 1 = 0x80000000,
+            //       N=1 Z=0 C=0 V=1.
+            clear_rom_head;
+            u_rom.mem[0] = 32'h2000_1000;
+            u_rom.mem[1] = 32'h0000_0009;
+            poke_hw(32'h08, 16'hF64F); poke_hw(32'h0A, 16'h71FF); // movw r1,#0xFFFF
+            poke_hw(32'h0C, 16'hF6C7); poke_hw(32'h0E, 16'h71FF); // movt r1,#0x7FFF
+            poke_hw(32'h10, 16'hF240); poke_hw(32'h12, 16'h0201); // movw r2,#1
+            poke_hw(32'h14, 16'hEB11); poke_hw(32'h16, 16'h0302); // adds.w r3,r1,r2
+            poke_hw(32'h18, 16'hDF00);             // svc
+            do_reset;
+            run_to_halt(300, ok);
+            check(ok, "s45c: no halt within cycle cap");
+            if (ok) begin
+                check(halt_cause === HALT_SVC, "s45c: halt cause != SVC");
+                chk_reg(3, 32'h8000_0000, "s45c adds.w result");
+                check(u_core.n_flag === 1'b1 && u_core.z_flag === 1'b0 &&
+                      u_core.c_flag === 1'b0 && u_core.v_flag === 1'b1,
+                      "s45c adds flags N=1 Z=0 C=0 V=1");
+            end
+
+            // s45d: adc with C=1 (set by adds): 0 + 0 + 1 = 1, C=0.
+            // s45e: sbc with C=1: 0 - 0 - ~1 = 0, Z=1 C=1.
+            // s45f: rsb: 2 - 1 = 1, C=1.
+            // s45g: eors (logical S): C passes through unchanged (LSL #0),
+            //       Z=1 from the zero result.
+            clear_rom_head;
+            u_rom.mem[0] = 32'h2000_1000;
+            u_rom.mem[1] = 32'h0000_0009;
+            poke_hw(32'h08, 16'hF64F); poke_hw(32'h0A, 16'h71FF); // movw r1,#0xFFFF
+            poke_hw(32'h0C, 16'hF6CF); poke_hw(32'h0E, 16'h71FF); // movt r1,#0xFFFF
+            poke_hw(32'h10, 16'hEB11); poke_hw(32'h12, 16'h0201); // adds.w r2,r1,r1 (C=1)
+            poke_hw(32'h14, 16'hEB50); poke_hw(32'h16, 16'h0300); // adcs.w r3,r0,r0
+            poke_hw(32'h18, 16'hDF00);             // svc
+            do_reset;
+            run_to_halt(300, ok);
+            check(ok, "s45d: no halt within cycle cap");
+            if (ok) begin
+                check(halt_cause === HALT_SVC, "s45d: halt cause != SVC");
+                chk_reg(3, 32'h0000_0001, "s45d adcs.w result");
+                check(u_core.n_flag === 1'b0 && u_core.z_flag === 1'b0 &&
+                      u_core.c_flag === 1'b0 && u_core.v_flag === 1'b0,
+                      "s45d adcs flags N=0 Z=0 C=0 V=0");
+            end
+            clear_rom_head;
+            u_rom.mem[0] = 32'h2000_1000;
+            u_rom.mem[1] = 32'h0000_0009;
+            poke_hw(32'h08, 16'hF64F); poke_hw(32'h0A, 16'h71FF); // movw r1,#0xFFFF
+            poke_hw(32'h0C, 16'hF6CF); poke_hw(32'h0E, 16'h71FF); // movt r1,#0xFFFF
+            poke_hw(32'h10, 16'hEB11); poke_hw(32'h12, 16'h0201); // adds.w r2,r1,r1 (C=1)
+            poke_hw(32'h14, 16'hEB70); poke_hw(32'h16, 16'h0300); // sbcs.w r3,r0,r0
+            poke_hw(32'h18, 16'hDF00);             // svc
+            do_reset;
+            run_to_halt(300, ok);
+            check(ok, "s45e: no halt within cycle cap");
+            if (ok) begin
+                check(halt_cause === HALT_SVC, "s45e: halt cause != SVC");
+                chk_reg(3, 32'h0000_0000, "s45e sbcs.w result (0-0-~1)");
+                check(u_core.n_flag === 1'b0 && u_core.z_flag === 1'b1 &&
+                      u_core.c_flag === 1'b1 && u_core.v_flag === 1'b0,
+                      "s45e sbcs flags N=0 Z=1 C=1 V=0");
+            end
+            clear_rom_head;
+            u_rom.mem[0] = 32'h2000_1000;
+            u_rom.mem[1] = 32'h0000_0009;
+            poke_hw(32'h08, 16'hF240); poke_hw(32'h0A, 16'h0101); // movw r1,#1
+            poke_hw(32'h0C, 16'hF240); poke_hw(32'h0E, 16'h0202); // movw r2,#2
+            poke_hw(32'h10, 16'hEBD1); poke_hw(32'h12, 16'h0302); // rsbs.w r3,r1,r2
+            poke_hw(32'h14, 16'hDF00);             // svc
+            do_reset;
+            run_to_halt(300, ok);
+            check(ok, "s45f: no halt within cycle cap");
+            if (ok) begin
+                check(halt_cause === HALT_SVC, "s45f: halt cause != SVC");
+                chk_reg(3, 32'h0000_0001, "s45f rsbs.w result (2-1)");
+                check(u_core.n_flag === 1'b0 && u_core.z_flag === 1'b0 &&
+                      u_core.c_flag === 1'b1 && u_core.v_flag === 1'b0,
+                      "s45f rsbs flags N=0 Z=0 C=1 V=0");
+            end
+            clear_rom_head;
+            u_rom.mem[0] = 32'h2000_1000;
+            u_rom.mem[1] = 32'h0000_0009;
+            poke_hw(32'h08, 16'hF64F); poke_hw(32'h0A, 16'h71FF); // movw r1,#0xFFFF
+            poke_hw(32'h0C, 16'hF6CF); poke_hw(32'h0E, 16'h71FF); // movt r1,#0xFFFF
+            poke_hw(32'h10, 16'hEB11); poke_hw(32'h12, 16'h0201); // adds.w r2,r1,r1 (C=1)
+            poke_hw(32'h14, 16'hEA91); poke_hw(32'h16, 16'h0301); // eors.w r3,r1,r1
+            poke_hw(32'h18, 16'hDF00);             // svc
+            do_reset;
+            run_to_halt(300, ok);
+            check(ok, "s45g: no halt within cycle cap");
+            if (ok) begin
+                check(halt_cause === HALT_SVC, "s45g: halt cause != SVC");
+                chk_reg(3, 32'h0000_0000, "s45g eors.w result");
+                check(u_core.n_flag === 1'b0 && u_core.z_flag === 1'b1 &&
+                      u_core.c_flag === 1'b1 && u_core.v_flag === 1'b0,
+                      "s45g eors flags N=0 Z=1 C=1(passthru) V=0");
+            end
+
+            // s46: the compare/test aliases (Rd==15 && S): result discarded,
+            //      flags set, V unchanged for TST/TEQ.
+            // s46a: TST keeps V=1 from a prior adds overflow; C passes
+            //       through (LSL #0 shifter carry).
+            clear_sram;
+            clear_rom_head;
+            u_rom.mem[0] = 32'h2000_1000;
+            u_rom.mem[1] = 32'h0000_0009;
+            poke_hw(32'h08, 16'hF64F); poke_hw(32'h0A, 16'h71FF); // movw r1,#0xFFFF
+            poke_hw(32'h0C, 16'hF6C7); poke_hw(32'h0E, 16'h71FF); // movt r1,#0x7FFF
+            poke_hw(32'h10, 16'hF240); poke_hw(32'h12, 16'h0201); // movw r2,#1
+            poke_hw(32'h14, 16'hEB11); poke_hw(32'h16, 16'h0302); // adds.w r3,r1,r2 (V=1)
+            poke_hw(32'h18, 16'hEA10); poke_hw(32'h1A, 16'h0F01); // tst.w r0,r1
+            poke_hw(32'h1C, 16'hDF00);             // svc
+            do_reset;
+            run_to_halt(300, ok);
+            check(ok, "s46a: no halt within cycle cap");
+            if (ok) begin
+                check(halt_cause === HALT_SVC, "s46a: halt cause != SVC");
+                chk_reg(3, 32'h8000_0000, "s46a r3 unchanged by tst");
+                check(u_core.n_flag === 1'b0 && u_core.z_flag === 1'b1 &&
+                      u_core.c_flag === 1'b0 && u_core.v_flag === 1'b1,
+                      "s46a tst flags N=0 Z=1 C=0 V=1(unchanged)");
+            end
+
+            // s46b: CMP 10 - 3 = 7: N=0 Z=0 C=1 V=0.
+            // s46c: CMN 0xFFFFFFFF + 1 = 0: N=0 Z=1 C=1 V=0.
+            // s46d: TEQ x^x = 0 with C=1 set up: C passes through.
+            clear_rom_head;
+            u_rom.mem[0] = 32'h2000_1000;
+            u_rom.mem[1] = 32'h0000_0009;
+            poke_hw(32'h08, 16'hF240); poke_hw(32'h0A, 16'h010A); // movw r1,#10
+            poke_hw(32'h0C, 16'hF240); poke_hw(32'h0E, 16'h0203); // movw r2,#3
+            poke_hw(32'h10, 16'hEBB1); poke_hw(32'h12, 16'h0F02); // cmp.w r1,r2
+            poke_hw(32'h14, 16'hDF00);             // svc
+            do_reset;
+            run_to_halt(300, ok);
+            check(ok, "s46b: no halt within cycle cap");
+            if (ok) begin
+                check(halt_cause === HALT_SVC, "s46b: halt cause != SVC");
+                check(u_core.n_flag === 1'b0 && u_core.z_flag === 1'b0 &&
+                      u_core.c_flag === 1'b1 && u_core.v_flag === 1'b0,
+                      "s46b cmp flags N=0 Z=0 C=1 V=0");
+            end
+            clear_rom_head;
+            u_rom.mem[0] = 32'h2000_1000;
+            u_rom.mem[1] = 32'h0000_0009;
+            poke_hw(32'h08, 16'hF64F); poke_hw(32'h0A, 16'h71FF); // movw r1,#0xFFFF
+            poke_hw(32'h0C, 16'hF6CF); poke_hw(32'h0E, 16'h71FF); // movt r1,#0xFFFF
+            poke_hw(32'h10, 16'hF240); poke_hw(32'h12, 16'h0201); // movw r2,#1
+            poke_hw(32'h14, 16'hEB11); poke_hw(32'h16, 16'h0F02); // cmn.w r1,r2
+            poke_hw(32'h18, 16'hDF00);             // svc
+            do_reset;
+            run_to_halt(300, ok);
+            check(ok, "s46c: no halt within cycle cap");
+            if (ok) begin
+                check(halt_cause === HALT_SVC, "s46c: halt cause != SVC");
+                chk_reg(1, 32'hFFFF_FFFF, "s46c r1 unchanged by cmn");
+                check(u_core.n_flag === 1'b0 && u_core.z_flag === 1'b1 &&
+                      u_core.c_flag === 1'b1 && u_core.v_flag === 1'b0,
+                      "s46c cmn flags N=0 Z=1 C=1 V=0");
+            end
+            clear_rom_head;
+            u_rom.mem[0] = 32'h2000_1000;
+            u_rom.mem[1] = 32'h0000_0009;
+            poke_hw(32'h08, 16'hF64F); poke_hw(32'h0A, 16'h71FF); // movw r1,#0xFFFF
+            poke_hw(32'h0C, 16'hF6CF); poke_hw(32'h0E, 16'h71FF); // movt r1,#0xFFFF
+            poke_hw(32'h10, 16'hEB11); poke_hw(32'h12, 16'h0201); // adds.w r2,r1,r1 (C=1)
+            poke_hw(32'h14, 16'hEA91); poke_hw(32'h16, 16'h0F01); // teq.w r3,r1,r1
+            poke_hw(32'h18, 16'hDF00);             // svc
+            do_reset;
+            run_to_halt(300, ok);
+            check(ok, "s46d: no halt within cycle cap");
+            if (ok) begin
+                check(halt_cause === HALT_SVC, "s46d: halt cause != SVC");
+                check(u_core.n_flag === 1'b0 && u_core.z_flag === 1'b1 &&
+                      u_core.c_flag === 1'b1 && u_core.v_flag === 1'b0,
+                      "s46d teq flags N=0 Z=1 C=1(passthru) V=0");
+            end
+
+            // s47: MOV/MVN shells and the ADD/SUB SP forms.
+            // s47a: add.w sp,sp,r1,lsl #2 / sub.w sp,sp,r1,lsl #2 around the
+            //       reset MSP 0x20001000, mov.w r0,sp read-back, and the
+            //       legal MOV-shell corners mov.w r13,r12 / mov.w r1,sp.
+            clear_sram;
+            clear_rom_head;
+            u_rom.mem[0] = 32'h2000_1000;
+            u_rom.mem[1] = 32'h0000_0009;
+            poke_hw(32'h08, 16'hF240); poke_hw(32'h0A, 16'h0104); // movw r1,#4
+            poke_hw(32'h0C, 16'hEB0D); poke_hw(32'h0E, 16'h0D81); // add.w sp,sp,r1,lsl #2
+            poke_hw(32'h10, 16'hEA4F); poke_hw(32'h12, 16'h000D); // mov.w r0,sp
+            poke_hw(32'h14, 16'hEBAD); poke_hw(32'h16, 16'h0D81); // sub.w sp,sp,r1,lsl #2
+            poke_hw(32'h18, 16'hF242); poke_hw(32'h1A, 16'h0C00); // movw r12,#0x2000
+            poke_hw(32'h1C, 16'hF2C2); poke_hw(32'h1E, 16'h0C00); // movt r12,#0x2000
+            poke_hw(32'h20, 16'hEA4F); poke_hw(32'h22, 16'h0D0C); // mov.w r13,r12
+            poke_hw(32'h24, 16'hEA4F); poke_hw(32'h26, 16'h010D); // mov.w r1,sp
+            poke_hw(32'h28, 16'hDF00);             // svc
+            do_reset;
+            run_to_halt(300, ok);
+            check(ok, "s47a: no halt within cycle cap");
+            if (ok) begin
+                check(halt_cause === HALT_SVC, "s47a: halt cause != SVC");
+                chk_reg(0,  32'h2000_1010, "s47a mov.w r0,sp after add");
+                chk_reg(12, 32'h2000_2000, "s47a r12 via movw/movt");
+                chk_reg(13, 32'h2000_2000, "s47a sp via mov.w r13,r12");
+                chk_reg(1,  32'h2000_2000, "s47a mov.w r1,sp");
+            end
+
+            // s47b: MOV/MVN shells: passthrough, shifted MOV (lsl #4), MVN
+            //       complement and movs.w flags (N/Z from the value, C
+            //       unchanged via the LSL #0 shifter carry).
+            // s47c: mov.w lr (legal: d==14), mvns.w (S=1 MVN shell) and
+            //       mov.w r0,lr read-back.
+            clear_sram;
+            clear_rom_head;
+            u_rom.mem[0] = 32'h2000_1000;
+            u_rom.mem[1] = 32'h0000_0009;
+            poke_hw(32'h08, 16'hF241); poke_hw(32'h0A, 16'h2134); // movw r1,#0x1234
+            poke_hw(32'h0C, 16'hEA4F); poke_hw(32'h0E, 16'h0201); // mov.w r2,r1
+            poke_hw(32'h10, 16'hEA4F); poke_hw(32'h12, 16'h1301); // mov.w r3,r1,lsl #4
+            poke_hw(32'h14, 16'hEA6F); poke_hw(32'h16, 16'h0401); // mvn.w r4,r1
+            poke_hw(32'h18, 16'hEA5F); poke_hw(32'h1A, 16'h0501); // movs.w r5,r1
+            poke_hw(32'h1C, 16'hDF00);             // svc
+            do_reset;
+            run_to_halt(300, ok);
+            check(ok, "s47b: no halt within cycle cap");
+            if (ok) begin
+                check(halt_cause === HALT_SVC, "s47b: halt cause != SVC");
+                chk_reg(2, 32'h0000_1234, "s47b mov.w r2,r1");
+                chk_reg(3, 32'h0001_2340, "s47b mov.w r3,r1,lsl #4");
+                chk_reg(4, 32'hFFFF_EDCB, "s47b mvn.w r4,r1");
+                chk_reg(5, 32'h0000_1234, "s47b movs.w r5,r1");
+                check(u_core.n_flag === 1'b0 && u_core.z_flag === 1'b0 &&
+                      u_core.c_flag === 1'b0 && u_core.v_flag === 1'b0,
+                      "s47b movs flags N=0 Z=0 C=0 V=0");
+            end
+            clear_rom_head;
+            u_rom.mem[0] = 32'h2000_1000;
+            u_rom.mem[1] = 32'h0000_0009;
+            poke_hw(32'h08, 16'hF241); poke_hw(32'h0A, 16'h2134); // movw r1,#0x1234
+            poke_hw(32'h0C, 16'hEA4F); poke_hw(32'h0E, 16'h0E01); // mov.w lr,r1
+            poke_hw(32'h10, 16'hEA7F); poke_hw(32'h12, 16'h0201); // mvns.w r2,r1
+            poke_hw(32'h14, 16'hEA4F); poke_hw(32'h16, 16'h000E); // mov.w r0,lr
+            poke_hw(32'h18, 16'hDF00);             // svc
+            do_reset;
+            run_to_halt(300, ok);
+            check(ok, "s47c: no halt within cycle cap");
+            if (ok) begin
+                check(halt_cause === HALT_SVC, "s47c: halt cause != SVC");
+                chk_reg(14, 32'h0000_1234, "s47c mov.w lr,r1");
+                chk_reg(2,  32'hFFFF_EDCB, "s47c mvns.w r2,r1");
+                chk_reg(0,  32'h0000_1234, "s47c mov.w r0,lr");
+                check(u_core.n_flag === 1'b1 && u_core.z_flag === 1'b0 &&
+                      u_core.c_flag === 1'b0 && u_core.v_flag === 1'b0,
+                      "s47c mvns flags N=1 Z=0 C=0 V=0");
+            end
+
+            // s48: UNDEF guards around the new arm: the register corners
+            //      (d==13, d==15&&!S, n/m in {13,15} per op), the SP-form
+            //      shift rule (lsl #4 with Rd==13), the S==1 MOV-shell
+            //      corner, and the unallocated / v7E-M-only ops 0101 and
+            //      0110 (PKHBT).
+            run_hw_image("s48a and d13",     16'hEA00, 16'h0D01, 16'h0000,
+                         16'h0000, 16'h0000, 2, HALT_UNDEF);
+            run_hw_image("s48b add m15",     16'hEB01, 16'h000F, 16'h0000,
+                         16'h0000, 16'h0000, 2, HALT_UNDEF);
+            run_hw_image("s48c sub n15",     16'hEBAF, 16'h0001, 16'h0000,
+                         16'h0000, 16'h0000, 2, HALT_UNDEF);
+            run_hw_image("s48d movs d13",    16'hEA5F, 16'h0D00, 16'h0000,
+                         16'h0000, 16'h0000, 2, HALT_UNDEF);
+            run_hw_image("s48e orr n13",     16'hEA4D, 16'h0001, 16'h0000,
+                         16'h0000, 16'h0000, 2, HALT_UNDEF);
+            run_hw_image("s48f tst n13",     16'hEA1D, 16'h0F00, 16'h0000,
+                         16'h0000, 16'h0000, 2, HALT_UNDEF);
+            run_hw_image("s48g sp lsl4",     16'hEB0D, 16'h1D00, 16'h0000,
+                         16'h0000, 16'h0000, 2, HALT_UNDEF);
+            run_hw_image("s48h op 0101",     16'hEAA0, 16'h0000, 16'h0000,
+                         16'h0000, 16'h0000, 2, HALT_UNDEF);
+            run_hw_image("s48i pkhbt",       16'hEAB0, 16'h0000, 16'h0000,
+                         16'h0000, 16'h0000, 2, HALT_UNDEF);
+            run_hw_image("s48j cmp n15",     16'hEBBF, 16'h0F00, 16'h0000,
+                         16'h0000, 16'h0000, 2, HALT_UNDEF);
+            run_hw_image("s48k and m15",     16'hEA01, 16'h000F, 16'h0000,
+                         16'h0000, 16'h0000, 2, HALT_UNDEF);
+            run_hw_image("s48l mvn m13",     16'hEA6F, 16'h000D, 16'h0000,
+                         16'h0000, 16'h0000, 2, HALT_UNDEF);
         end
     endtask
 

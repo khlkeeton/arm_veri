@@ -28,13 +28,21 @@
 @   [8] LDR/STR (immediate) .W: Rn-base word load/store with imm12 up to
 @                                     4092, the SP-relative (Rn==13) form,
 @                                     and LoadWritePC via ldr.w pc.
+@   [9] data processing (shifted register): the five logical ops with pool
+@                                     ground truth plus shifted operand2,
+@                                     all four shift types and rrx (after a
+@                                     C=1 setup), the arithmetic flag forms,
+@                                     the TST/TEQ/CMP/CMN aliases, the
+@                                     MOV/MVN shells and the ADD/SUB SP
+@                                     forms with an SP read-back.
 @
 @ Only UNCONDITIONAL B/BL .W are decoded among branches, and gas promotes a
 @ far conditional B<cond> to the undecoded B<cond>.W — so every conditional
 @ branch below stays within its +-256 range and targets a trampoline:
-@ blocks [1]-[5] share .Lfailtr, block [6] uses local .L6a/.L6b/.L6c. Each
-@ trampoline hops to fail with a plain 16-bit B (11-bit offset, +-2048).
-@ The far entry jump (b.w .Lmain) is the only other 32-bit branch.
+@ blocks [1]-[5] share .Lfailtr, block [6] uses local .L6a/.L6b/.L6c and
+@ block [9] uses .L9ta-.L9tf. Each trampoline hops to fail with a plain
+@ 16-bit B (11-bit offset, +-2048). The far entry jump (b.w .Lmain) is the
+@ only other 32-bit branch.
 @
 @ imm32 = SignExtend(S:I1:I2:imm10:imm11:'0'), S=ir[10], imm10=ir[9:0],
 @ J1=ir2[13], J2=ir2[11], imm11=ir2[10:0], I1=~(J1^S), I2=~(J2^S).
@@ -360,9 +368,174 @@ reset:
     cmp  r2, r1
     bne  .L8tc
     addw sp, sp, #0x800          @ restore sp
-    b    .L8d
+    b    .L9
 .L8tc:
     b    fail
+.L9:
+    @ ---- [9] Data processing (shifted register), Table A5-22 ----
+    @ hw1 = 11101 0 op S Rn, hw2 = 0 imm3 Rd imm2 type Rm; operand2 =
+    @ Shift(Rm, type, imm3:imm2) through the ALU shifter.  Aliases: Rd==15
+    @ with S -> TST/TEQ (logical) / CMP/CMN (arithmetic), flags only; Rn==15
+    @ with ORR/ORN -> the MOV/MVN shells (operand1 fed zero); Rn==13 with
+    @ ADD/SUB -> the SP +- register forms (Rd==13 requires LSL <= 3).
+    @ 9a: the five logical ops against pool ground truth, plus two shifted
+    @     operand2 variants proving the shifter is in the datapath.
+    ldr.w r0, .Lexp9op1        @ 0x0F0F0F0F
+    ldr.w r1, .Lexp9op2        @ 0x00FF00FF
+    and.w  r2, r0, r1          @ 0x000F000F
+    ldr.w  r3, .Lexp9and
+    cmp    r2, r3
+    bne    .L9ta
+    orr.w  r2, r0, r1          @ 0x0FFF0FFF
+    ldr.w  r3, .Lexp9orr
+    cmp    r2, r3
+    bne    .L9ta
+    eor.w  r2, r0, r1          @ 0x0FF00FF0
+    ldr.w  r3, .Lexp9eor
+    cmp    r2, r3
+    bne    .L9ta
+    bic.w  r2, r0, r1          @ 0x0F000F00
+    ldr.w  r3, .Lexp9bic
+    cmp    r2, r3
+    bne    .L9ta
+    orn.w  r2, r0, r1          @ 0xFF0FFF0F
+    ldr.w  r3, .Lexp9orn
+    cmp    r2, r3
+    bne    .L9ta
+    bic.w  r2, r0, r1, lsr #8  @ 0x0F0F0F0F & ~0x0000FF00 = 0x0F0F000F
+    ldr.w  r3, .Lexp9biclsr
+    cmp    r2, r3
+    bne    .L9ta
+    eor.w  r2, r0, r1, ror #4  @ 0x0F0F0F0F ^ 0xF00FF00F = 0xFF00FF00
+    ldr.w  r3, .Lexp9eorr
+    cmp    r2, r3
+    bne    .L9ta
+    b      .L9b
+.L9ta:
+    b      fail
+.L9b:
+    @ 9b: rrx after a C=1 setup (movs.w rot-8 expansion carry) and the
+    @     asr #31 shifter carry.  C for the logical ops is the shifter
+    @     carry, so the orrs carry S=1 (gas spelling: orrs.w, S before the
+    @     width suffix): rrx of 1 with C=1 carries out 1; asr #31 of 1
+    @     carries r0[30] = 0.  (An S=0 orr would leave the stale movs carry
+    @     in place and prove nothing.)
+    movs.w r1, #0x80000000     @ C=1 (expansion carry-out)
+    movw   r0, #1              @ movw leaves flags alone
+    orrs.w r2, r0, r0, rrx     @ r2 = 1 | 0x80000000 = 0x80000001, C=1
+    bcc    .L9tb               @ fail if C=0
+    ldr.w  r3, .Lexp9rrx
+    cmp    r2, r3
+    bne    .L9tb
+    orrs.w r2, r0, r0, asr #31 @ operand2 = 0 -> r2 = 1, C=0 (r0[30])
+    bcs    .L9tb               @ fail if C=1
+    cmp    r2, #1
+    bne    .L9tb
+    b      .L9c
+.L9tb:
+    b      fail
+.L9c:
+    @ 9c: arithmetic flag forms (AddWithCarry): carry-out, the adc chain,
+    @     signed overflow and the subtract borrow.
+    movw   r1, #0xFFFF
+    movt   r1, #0xFFFF         @ r1 = 0xFFFFFFFF
+    movw   r0, #1
+    adds.w r2, r1, r0          @ 0xFFFFFFFF + 1 = 0: Z=1 C=1
+    bne    .L9tc               @ fail if Z=0
+    bcc    .L9tc               @ fail if C=0
+    adcs.w r3, r0, r0          @ 1 + 1 + C(1) = 3: Z=0 C=0
+    beq    .L9tc               @ fail if Z=1
+    bcs    .L9tc               @ fail if C=1
+    cmp    r3, #3
+    bne    .L9tc
+    movw   r1, #0xFFFF
+    movt   r1, #0x7FFF         @ r1 = 0x7FFFFFFF
+    adds.w r2, r1, r0          @ 0x80000000: N=1 V=1 C=0
+    bpl    .L9tc               @ fail if N=0
+    bvc    .L9tc               @ fail if V=0
+    bcs    .L9tc               @ fail if C=1
+    movw   r1, #1
+    movw   r2, #2
+    subs.w r3, r1, r2          @ -1: N=1 C=0 (borrow) V=0
+    bpl    .L9tc               @ fail if N=0
+    bcs    .L9tc               @ fail if C=1
+    bvs    .L9tc               @ fail if V=1
+    b      .L9d
+.L9tc:
+    b      fail
+.L9d:
+    @ 9d: the compare/test aliases (Rd==15 && S): result discarded, flags
+    @     set; TST/TEQ leave V unchanged and C passes through the LSL #0
+    @     shifter; CMP/CMN set all four.
+    movw   r1, #0x00F0
+    tst.w  r1, r1, lsr #4      @ 0xF0 & (0xF0 >> 4) = 0 -> Z=1
+    bne    .L9td               @ fail if Z=0
+    movw   r1, #0xFFFF
+    movt   r1, #0x7FFF         @ r1 = 0x7FFFFFFF
+    movw   r0, #1
+    adds.w r2, r1, r0          @ 0x80000000: V=1 C=0
+    bvc    .L9td               @ fail if V=0
+    teq.w  r2, r2              @ 0 -> Z=1; V stays 1; C stays 0
+    bne    .L9td               @ fail if Z=0
+    bvc    .L9td               @ fail if V=0 (unchanged)
+    bcs    .L9td               @ fail if C=1 (passthrough of 0)
+    movw   r1, #10
+    movw   r2, #3
+    cmp.w  r1, r2, lsl #1      @ 10 - 6 = 4: N=0 Z=0 C=1 V=0
+    bmi    .L9td               @ fail if N=1
+    beq    .L9td               @ fail if Z=1 (expect the not-equal Z=0)
+    bcc    .L9td               @ fail if C=0
+    movw   r1, #0xFFFF
+    movt   r1, #0xFFFF         @ r1 = 0xFFFFFFFF
+    movw   r2, #1
+    cmn.w  r1, r2, lsl #28     @ -1 + 0x10000000 = 0x0FFFFFFF: Z=0 C=1 V=0
+    bmi    .L9td               @ fail if N=1
+    beq    .L9td               @ fail if Z=1 (expect the not-equal Z=0)
+    bcc    .L9td               @ fail if C=0
+    bvs    .L9td               @ fail if V=1
+    b      .L9e
+.L9td:
+    b      fail
+.L9e:
+    @ 9e: MOV/MVN shells (Rn==15): operand1 is fed zero and the shell
+    @     honours the shift field; movs.w sets N/Z from the value.
+    movw   r1, #0x0078
+    movt   r1, #0x5634         @ r1 = 0x56340078
+    mov.w  r2, r1, lsr #4      @ 0x05634007
+    ldr.w  r3, .Lexp9movlsr
+    cmp    r2, r3
+    bne    .L9te
+    mvn.w  r2, r1, lsl #28     @ ~(0x56340078 << 28) = ~0x80000000
+    ldr.w  r3, .Lexp9mvnlsl
+    cmp    r2, r3
+    bne    .L9te
+    movw   r1, #0x8000
+    movt   r1, #0x8000         @ r1 = 0x80000000 (bit 31 set — 0x8000
+                               @ alone would leave N=0 and trip bpl)
+    movs.w r2, r1              @ r2 = 0x80000000: N=1 Z=0
+    bpl    .L9te               @ fail if N=0
+    beq    .L9te               @ fail if Z=1
+    b      .L9f
+.L9te:
+    b      fail
+.L9f:
+    @ 9f: ADD/SUB (SP +- register), Rn==13.  Rd==13 with LSL #2 is the
+    @     legal SP-form corner; mov.w r0,sp reads SP back through the MOV
+    @     shell (Rm==13 is legal there).
+    movw   r1, #4
+    add.w  r2, sp, r1, lsl #2  @ r2 = sp + 16
+    sub.w  sp, sp, r1, lsl #2  @ sp -= 16 (Rd==13, LSL #2: legal)
+    add.w  sp, sp, r1, lsl #2  @ restore sp
+    mov.w  r0, sp              @ r0 = sp (MOV shell, Rm==13)
+    add.w  r3, sp, r1, lsl #2  @ r3 = sp + 16
+    cmp    r2, r3              @ both sp+16 -> equal
+    bne    .L9tf
+    mov.w  r3, sp              @ r3 = sp
+    cmp    r0, r3
+    bne    .L9tf
+    b      .L8d
+.L9tf:
+    b      fail
 .L8d:
     @ 8d: LoadWritePC via ldr.w pc (Rt==15): the loaded word carries the
     @ Thumb bit, so PC redirects to pass — the .W load-to-PC path.
@@ -418,3 +591,27 @@ pass:
     .long .L7back         @ backward ADR target address
 .Laddr8pass:
     .long pass + 1        @ LoadWritePC target for block [8d]
+.Lexp9op1:
+    .long 0x0F0F0F0F      @ block [9a] operand 1
+.Lexp9op2:
+    .long 0x00FF00FF      @ block [9a] operand 2
+.Lexp9and:
+    .long 0x000F000F      @ 9a: op1 & op2
+.Lexp9orr:
+    .long 0x0FFF0FFF      @ 9a: op1 | op2
+.Lexp9eor:
+    .long 0x0FF00FF0      @ 9a: op1 ^ op2
+.Lexp9bic:
+    .long 0x0F000F00      @ 9a: op1 & ~op2
+.Lexp9biclsr:
+    .long 0x0F0F000F      @ 9a: op1 & ~(op2 lsr #8)
+.Lexp9orn:
+    .long 0xFF0FFF0F      @ 9a: op1 | ~op2
+.Lexp9eorr:
+    .long 0xFF00FF00      @ 9a: op1 ^ (op2 ror #4)
+.Lexp9rrx:
+    .long 0x80000001      @ 9b: 1 | rrx(1) with C=1
+.Lexp9movlsr:
+    .long 0x05634007      @ 9e: 0x56340078 lsr #4
+.Lexp9mvnlsl:
+    .long 0x7FFFFFFF      @ 9e: ~(0x56340078 << 28)
