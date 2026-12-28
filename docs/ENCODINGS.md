@@ -1095,14 +1095,81 @@ sign-extension test. s67 uses `#1, #31` instead, whose field
 for hand-computing expected bit-field results: run them through a
 model, never mental hex arithmetic.
 
+### Saturating data processing — SSAT/USAT (phase 5 step 13)
+
+Same "plain binary immediate" group as ADDW/SUBW/ADR and the bit-field
+family (`ir[15:11]==11110`, `ir[10]==0`, `ir[9]==1`), selected by
+`ir[8]==1 && ir[6]==0 && ir[4]==0` — `ir[7]` and `ir[5]` are both free
+bits, so the guard must NOT collapse to `ir[6:4]==000` (that forces
+sh=0 and makes the ASR forms unreachable):
+
+```
+ir[8:4] = 1 u 0 s 0     u = ir[7]: 0 SSAT / 1 USAT
+                        s = ir[5]: 0 LSL / 1 ASR
+hw2 (ir2) = 0  imm3[2:0]  Rd[3:0]  imm2[1:0]  0  sat_imm[4:0]
+shift amount = imm3:imm2 = {ir2[14:12], ir2[7:6]}, run through
+DecodeImmShift({sh, 0}, imm3:imm2) (LSL for sh=0, ASR for sh=1).
+```
+
+**saturate_to field asymmetry** (spec-confirmed, the step's main trap):
+the user immediate `#N` and the encoded `sat_imm` field differ between
+the two mnemonics — SSAT's range is 1–32 with `saturate_to = sat_imm+1`
+(field = N−1), while USAT's range is 0–31 with `saturate_to = sat_imm`
+(field = N; gas rejects `#32`). Conflating them silently shifts every
+boundary by one.
+
+Per the DDI0403E.e pseudocode: operand = `Shift(R[n], stype, amount,
+APSR.C)` (C ignored), then `SignedSatQ`/`UnsignedSatQ` clamps to
+`[-2^(bits-1), 2^(bits-1)-1]` / `[0, 2^bits-1]`; SSAT SignExtend- and
+USAT ZeroExtend-extends the clamped value into R[d], and **only the
+saturation itself** sets sticky `APSR.Q = 1`. The family never writes
+N/Z/C/V and has no IT restrictions. This core implements Q as a sticky
+`q_flag` register (reset → 0, set on saturation, cleared only by reset
+— MSR arrives in phase 8), observable from tb_core.
+
+UNDEF corners become deterministic UNDEF halts (file-header
+convention), all decode-time guards: `Rd ∈ {13,15}`, `Rn ∈ {13,15}`,
+and ASR #0 (`sh && imm3:imm2 == 0` — the spec's HaveDSPExt redirect to
+SSAT16/USAT16, UNDEFINED here). Note **SSAT16/USAT16 do not exist in
+the Thumb space at all** (gas rejects them); the older "Still UNDEF"
+list below used to list them in error. gas also silently rewrites
+`asr #0` to `lsl #0` (sh=0), so the ASR-#0 corner is hand-encode-only.
+
+Verified bytes (gas 13.2 + Python model cross-checked byte-for-byte):
+
+| instruction | bytes | note |
+|-------------|-------|------|
+| `ssat r5, #8, r3`          | `f303 0507` | sat_imm = 7 (N−1), sh=0 |
+| `ssat r8, #32, r1`         | `f301 081f` | sat_imm = 31 → saturate_to 32 |
+| `usat r9, #0, r1`          | `f381 0900` | sat_imm = 0 → everything → 0 |
+| `usat r10, #8, r3`         | `f383 0a08` | sat_imm = 8 (not 7!) |
+| `ssat r0, #1, r4, asr #1`  | `f324 0040` | sh=1 → 0xF32x shell |
+| `ssat r0, #1, r4, asr #0`  | `f325 0606` | hand-encoded UNDEF guard |
+
+Ground truth: tb_core s69 functional + s69b Q-stays-0 + s70a–j UNDEF
+guards; coverage32 block [16] proves the decode on the SoC 32-bit fetch
+path. s69 runs 11 ops over `r1 = 0xFFFF8001`, `r2 = 0x7FFF`,
+`r3 = 0x7FFFFFFF`, `r4 = 0x80000000` and places `cmp r1, r2`
+(N=1 Z=0 C=1 V=0) immediately before them to prove the family leaves
+flags untouched, then checks `q_flag === 1` after the saturations.
+s69b runs in-range-only ops and requires `q_flag === 0`. s70a–j
+hand-encode every UNDEF corner (d/n ∈ {13,15} × {ssat,usat}, plus
+ASR #0 × {ssat,usat}).
+
+Test-authoring trap: the SatQ comparisons mix signed and unsigned
+magnitudes, and naive Verilog `>=` coerces the negative side into a
+huge unsigned value. The SatQ functions use a sign-bit-flip offset
+trick (`(x ^ 32'h8000_0000) >= (min ^ 32'h8000_0000)`) to keep the
+comparisons unsigned-safe.
+
 ### Still UNDEF in the 32-bit space (later phase-5 steps)
 
-Plain binary immediate ops other than ADDW/SUBW/ADR and the bit-field
-family — the saturating ops SSAT/SSAT16, USAT/USAT16 and the remaining
-unallocated `ir[8:4]` values — MSR/MRS/hints/UDF (the rest of the
-branches-&-misc group, including the `1?10` unallocated `ir2` values in
-the `ir2[15]==1` branch space and the cond-111x T3 redirect). The
-decoder's `default` arm UNDEFs all of these.
+Plain binary immediate ops other than ADDW/SUBW/ADR, the bit-field
+family and SSAT/USAT — the remaining unallocated `ir[8:4]` values —
+MSR/MRS/hints/UDF (the rest of the branches-&-misc group, including
+the `1?10` unallocated `ir2` values in the `ir2[15]==1` branch space
+and the cond-111x T3 redirect). The decoder's `default` arm UNDEFs all
+of these.
 
 ## Deferred (later phases)
 
@@ -1114,6 +1181,7 @@ decoder's `default` arm UNDEFs all of these.
   load/store indexing forms — (register) offsets and T3 immediate
   post-/pre-indexed, the multiply/divide family MUL/MLA/MLS/UMULL/
   SMULL/SDIV/UDIV, the 32-bit LDM/STM family LDM/LDMIA/STM/STMIA/
-  LDMDB/STMDB, the conditional branch B<c>.W T3, and the bit-field
-  family SBFX/UBFX/BFI/BFC) and what is still UNDEF.
+  LDMDB/STMDB, the conditional branch B<c>.W T3, the bit-field
+  family SBFX/UBFX/BFI/BFC, and the saturating ops SSAT/USAT) and
+  what is still UNDEF.
 - Exception model (SVC/BKPT become real exceptions), NVIC, MPU.

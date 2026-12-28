@@ -67,6 +67,12 @@
 //                the lsb=31 boundary, mid-register insert/clear, the
 //                BFI Rn==15 -> BFC redirect and flag immunity) plus the
 //                UNDEF guards (d/n corners, msb<lsb, lsb+width-1>31).
+//   Scenarios 69..70: Phase 5 step 13 — the saturating ops SSAT/USAT
+//                (signed/unsigned saturation both directions, sat_to
+//                0/1/32 boundaries, LSL/ASR shifts, N/Z/C/V immunity,
+//                the sticky Q set on saturation and cleared when nothing
+//                saturates) plus the UNDEF guards (d/n corners and the
+//                hand-encoded ASR #0 redirect-to-SSAT16/USAT16 corner).
 //
 // The m_req bus-master protocol (single-cycle request pulses, no rvalid
 // without a request) is monitored continuously.
@@ -2481,6 +2487,115 @@ module tb_core;
             run_hw_image("s68j bfc msb<lsb", 16'hF36F, 16'h1202,
                          16'h0000, 16'h0000, 16'h0000, 2, HALT_UNDEF);
             run_hw_image("s68k bfc d=15",  16'hF36F, 16'h0F0F,
+                         16'h0000, 16'h0000, 16'h0000, 2, HALT_UNDEF);
+
+            // s69: the saturating ops (step 13).  hw1 = 11110 0 1 1 usat 0
+            //      sh 0 Rn (ir[7]=USAT select, ir[5]=sh: 0 LSL / 1 ASR);
+            //      hw2 = 0 imm3 Rd imm2 0 sat_imm.  saturate_to = sat_imm+1
+            //      (SSAT, 1..32) / sat_imm (USAT, 0..31); the user immediate
+            //      #N is saturate_to, so the SSAT field is N-1 and the USAT
+            //      field is N.  Sources: r1=-32767, r2=32767, r3=2^31-1,
+            //      r4=-2^31.  The checks cover signed/unsigned saturation in
+            //      both directions, the sat_to=0/1/32 boundaries, LSL/ASR
+            //      shifts, N/Z/C/V immunity (cmp r1,r2 = -65534 leaves
+            //      N=1 Z=0 C=1 V=0 and nothing in the family writes them) and
+            //      the sticky Q set on saturation.  Every byte is gas-verified.
+            clear_sram;
+            clear_rom_head;
+            u_rom.mem[0] = 32'h2000_1000;   // initial MSP
+            u_rom.mem[1] = 32'h0000_0009;   // reset vector -> 0x08 | 1
+            poke_hw(32'h08, 16'hF248); poke_hw(32'h0A, 16'h0101); // movw r1,#0x8001
+            poke_hw(32'h0C, 16'hF6CF); poke_hw(32'h0E, 16'h71FF); // movt r1,#0xFFFF
+            poke_hw(32'h10, 16'hF647); poke_hw(32'h12, 16'h72FF); // movw r2,#0x7FFF
+            poke_hw(32'h14, 16'hF64F); poke_hw(32'h16, 16'h73FF); // movw r3,#0xFFFF
+            poke_hw(32'h18, 16'hF6C7); poke_hw(32'h1A, 16'h73FF); // movt r3,#0x7FFF
+            poke_hw(32'h1C, 16'hF240); poke_hw(32'h1E, 16'h0400); // movw r4,#0
+            poke_hw(32'h20, 16'hF2C8); poke_hw(32'h22, 16'h0400); // movt r4,#0x8000
+            poke_hw(32'h24, 16'h4291);             // cmp r1,r2 (N=1 Z=0 C=1 V=0)
+            poke_hw(32'h26, 16'hF303); poke_hw(32'h28, 16'h0507); // ssat r5,#8,r3
+            poke_hw(32'h2A, 16'hF304); poke_hw(32'h2C, 16'h0607); // ssat r6,#8,r4
+            poke_hw(32'h2E, 16'hF301); poke_hw(32'h30, 16'h070F); // ssat r7,#16,r1
+            poke_hw(32'h32, 16'hF301); poke_hw(32'h34, 16'h081F); // ssat r8,#32,r1
+            poke_hw(32'h36, 16'hF381); poke_hw(32'h38, 16'h0908); // usat r9,#8,r1
+            poke_hw(32'h3A, 16'hF383); poke_hw(32'h3C, 16'h0A08); // usat r10,#8,r3
+            poke_hw(32'h3E, 16'hF382); poke_hw(32'h40, 16'h0B10); // usat r11,#16,r2
+            poke_hw(32'h42, 16'hF382); poke_hw(32'h44, 16'h0C00); // usat r12,#0,r2
+            poke_hw(32'h46, 16'hF324); poke_hw(32'h48, 16'h0040); // ssat r0,#1,r4,asr#1
+            poke_hw(32'h4A, 16'hF303); poke_hw(32'h4C, 16'h0546); // ssat r5,#7,r3,lsl#1
+            poke_hw(32'h4E, 16'hF3A3); poke_hw(32'h50, 16'h065F); // usat r6,#31,r3,asr#1
+            poke_hw(32'h52, 16'hDF00);             // svc 0
+            do_reset;
+            run_to_halt(500, ok);
+            check(ok, "s69: no halt within cycle cap");
+            if (ok) begin
+                check(halt_cause === HALT_SVC, "s69: halt cause != SVC");
+                chk_reg( 5, 32'hFFFF_FFFE, "s69");  // ssat #7 lsl#1: -2 in range
+                chk_reg( 6, 32'h3FFF_FFFF, "s69");  // usat #31 asr#1: in range
+                chk_reg( 7, 32'hFFFF_8001, "s69");  // ssat #16: in range
+                chk_reg( 8, 32'hFFFF_8001, "s69");  // ssat #32: identity
+                chk_reg( 9, 32'h0000_0000, "s69");  // usat #8: neg -> 0
+                chk_reg(10, 32'h0000_00FF, "s69");  // usat #8: pos sat -> 255
+                chk_reg(11, 32'h0000_7FFF, "s69");  // usat #16: in range
+                chk_reg(12, 32'h0000_0000, "s69");  // usat #0: -> 0
+                chk_reg( 0, 32'hFFFF_FFFF, "s69");  // ssat #1 asr#1: neg sat -> -1
+                check(u_core.n_flag === 1'b1, "s69 N unchanged");
+                check(u_core.z_flag === 1'b0, "s69 Z unchanged");
+                check(u_core.c_flag === 1'b1, "s69 C unchanged");
+                check(u_core.v_flag === 1'b0, "s69 V unchanged");
+                check(u_core.q_flag === 1'b1, "s69 Q set on saturation");
+            end
+
+            // s69b: Q stays 0 when nothing saturates (reset clears it; every
+            //       op here is in range / identity, so the family must not
+            //       set the sticky Q).
+            clear_sram;
+            clear_rom_head;
+            u_rom.mem[0] = 32'h2000_1000;   // initial MSP
+            u_rom.mem[1] = 32'h0000_0009;   // reset vector -> 0x08 | 1
+            poke_hw(32'h08, 16'hF248); poke_hw(32'h0A, 16'h0101); // movw r1,#0x8001
+            poke_hw(32'h0C, 16'hF6CF); poke_hw(32'h0E, 16'h71FF); // movt r1,#0xFFFF
+            poke_hw(32'h10, 16'hF647); poke_hw(32'h12, 16'h72FF); // movw r2,#0x7FFF
+            poke_hw(32'h14, 16'hF64F); poke_hw(32'h16, 16'h73FF); // movw r3,#0xFFFF
+            poke_hw(32'h18, 16'hF6C7); poke_hw(32'h1A, 16'h73FF); // movt r3,#0x7FFF
+            poke_hw(32'h1C, 16'hF301); poke_hw(32'h1E, 16'h050F); // ssat r5,#16,r1
+            poke_hw(32'h20, 16'hF382); poke_hw(32'h22, 16'h0610); // usat r6,#16,r2
+            poke_hw(32'h24, 16'hF303); poke_hw(32'h26, 16'h071F); // ssat r7,#32,r3
+            poke_hw(32'h28, 16'hDF00);             // svc 0
+            do_reset;
+            run_to_halt(500, ok);
+            check(ok, "s69b: no halt within cycle cap");
+            if (ok) begin
+                check(halt_cause === HALT_SVC, "s69b: halt cause != SVC");
+                chk_reg( 5, 32'hFFFF_8001, "s69b"); // ssat #16 in range
+                chk_reg( 6, 32'h0000_7FFF, "s69b"); // usat #16 in range
+                chk_reg( 7, 32'h7FFF_FFFF, "s69b"); // ssat #32 identity
+                check(u_core.q_flag === 1'b0, "s69b Q clear when no saturation");
+            end
+
+            // s70: step-13 UNDEF guards, hand-encoded.  d/n in {13,15} for
+            //      both forms; ASR #0 (sh=1 && imm3:imm2==0) — the
+            //      HaveDSPExt redirect to SSAT16/USAT16, UNDEFINED here.
+            //      gas rejects d/n in {13,15} and rewrites "asr #0" to
+            //      "lsl #0" (sh=0), so only hand encoding reaches these.
+            run_hw_image("s70a ssat d=13", 16'hF305, 16'h0D06,
+                         16'h0000, 16'h0000, 16'h0000, 2, HALT_UNDEF);
+            run_hw_image("s70b ssat d=15", 16'hF305, 16'h0F06,
+                         16'h0000, 16'h0000, 16'h0000, 2, HALT_UNDEF);
+            run_hw_image("s70c ssat n=13", 16'hF30D, 16'h0606,
+                         16'h0000, 16'h0000, 16'h0000, 2, HALT_UNDEF);
+            run_hw_image("s70d ssat n=15", 16'hF30F, 16'h0606,
+                         16'h0000, 16'h0000, 16'h0000, 2, HALT_UNDEF);
+            run_hw_image("s70e usat d=13", 16'hF385, 16'h0D07,
+                         16'h0000, 16'h0000, 16'h0000, 2, HALT_UNDEF);
+            run_hw_image("s70f usat d=15", 16'hF385, 16'h0F07,
+                         16'h0000, 16'h0000, 16'h0000, 2, HALT_UNDEF);
+            run_hw_image("s70g usat n=13", 16'hF38D, 16'h0607,
+                         16'h0000, 16'h0000, 16'h0000, 2, HALT_UNDEF);
+            run_hw_image("s70h usat n=15", 16'hF38F, 16'h0607,
+                         16'h0000, 16'h0000, 16'h0000, 2, HALT_UNDEF);
+            run_hw_image("s70i ssat asr#0", 16'hF325, 16'h0606,
+                         16'h0000, 16'h0000, 16'h0000, 2, HALT_UNDEF);
+            run_hw_image("s70j usat asr#0", 16'hF3A5, 16'h0707,
                          16'h0000, 16'h0000, 16'h0000, 2, HALT_UNDEF);
         end
     endtask

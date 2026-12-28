@@ -64,7 +64,8 @@
 //     UNDEFINED/reserved encodings latch a halt cause and stop the core
 //     (observable via halted/halt_cause) instead of raising an exception. Bus
 //     errors halt with HALT_BUSERR (BusFault is phase 6/7).
-//   * APSR.Q (saturation) is tied 0; no instruction in this subset sets it.
+//   * APSR.Q (saturation) is a sticky flag: SSAT/USAT set it when they
+//     saturate (step 13); nothing reads it yet (MRS/MSR arrive in phase 8).
 //   * STMEA-with-base-not-lowest-in-list stores the base register's OLD value
 //     (architecturally UNKNOWN; deterministic choice).
 //   * R0-R12 are cleared by reset (simulation convenience; real hardware leaves
@@ -167,9 +168,9 @@ module arm_core (
     wire [31:0] pc_aln   = {pc_plus4[31:2], 2'b00};      // Align(epc+4, 4)
 
     // =========================================================================
-    // Flags (APSR N/Z/C/V). Q is tied 0.
+    // Flags (APSR N/Z/C/V/Q). Q is sticky: SSAT/USAT set it on saturation.
     // =========================================================================
-    reg n_flag, z_flag, c_flag, v_flag;
+    reg n_flag, z_flag, c_flag, v_flag, q_flag;
 
     // =========================================================================
     // Instruction register (the fetched halfword) and decoded control.
@@ -335,10 +336,12 @@ module arm_core (
                                   // 0x44xx/0x46xx, d = {ir[7],ir[2:0]}) can
                                   // encode d==15; every 3-bit Rd form
                                   // addresses r0-r7 only, never PC.
-    reg  [2:0]  d_res_cls;        // writeback result source: 0 ALU, 1 MUL, 2 EXT,
+    reg  [3:0]  d_res_cls;        // writeback result source: 0 ALU, 1 MUL, 2 EXT,
                                   // 3 MOVW imm16, 4 MOVT {imm16, old[15:0]},
                                   // 5 mod-imm MOV (imm32), 6 mod-imm MVN (~imm32),
-                                  // 7 bit-field (SBFX/UBFX/BFI/BFC)
+                                  // 7 bit-field (SBFX/UBFX/BFI/BFC),
+                                  // 8 saturate (SSAT/USAT)
+    reg         d_sat_en;         // SSAT/USAT: set sticky APSR.Q on saturation
     reg  [2:0]  d_ext_op;         // extend/reverse select (d_res_cls==2)
     reg  [1:0]  d_bf_sel;         // bit-field select (d_res_cls==7):
                                   // 0 SBFX, 1 UBFX, 2 BFI, 3 BFC
@@ -494,14 +497,83 @@ module arm_core (
     wire       bf_ovf = (bf_sum > 6'd31);
     wire       bf_inv = (bf_f < bf_lsb);
 
+    // ---- saturating ops (SSAT/USAT, step 13) ------------------------------
+    // hw1 = 11110 0 1 1 usat 0 sh 0 Rn (ir[7] = USAT select, ir[5] = sh:
+    // 0 LSL / 1 ASR); hw2 = 0 imm3[2:0] Rd[3:0] imm2[1:0] 0 sat_imm[4:0]; the
+    // shift amount is imm3:imm2.  saturate_to = sat_imm+1 (SSAT, 1..32) or
+    // sat_imm (USAT, 0..31).  operand = Shift(Rn, {sh,1'b0}, imm3:imm2) —
+    // APSR.C is ignored.  SSAT writes SignExtend(result, 32), USAT
+    // ZeroExtend(result, 32); both set the sticky APSR.Q when they saturate.
+    // Decode-time UNDEF guards (file-header convention): d/n in {13,15}; and
+    // ASR #0 (sh && amount==0 — the HaveDSPExt redirect to SSAT16/USAT16,
+    // UNDEFINED here).  gas rewrites "asr #0" to "lsl #0", so the ASR-#0
+    // corner is only hand-encodable.
+    wire        sat_usat  = ir[7];                    // 0 SSAT, 1 USAT
+    wire        sat_sh    = ir[5];                    // 0 LSL, 1 ASR
+    wire [4:0]  sat_simm  = {ir2[14:12], ir2[7:6]};   // imm3:imm2
+    wire [4:0]  sat_imm   = ir2[4:0];
+    wire [5:0]  sat_to    = sat_usat ? {1'b0, sat_imm}
+                                     : ({1'b0, sat_imm} + 6'd1);   // 0..32
+    wire [1:0]  sat_stype = {sat_sh, 1'b0};           // 00 LSL, 10 ASR
+
+    // Shift Rn by the immediate amount.  rd_a = ir[3:0] (Rn); Rn 13/15 are
+    // UNDEF'd, so ra_data is always a real register on a committed path.
+    // APSR.C is ignored and carry_out is unused.
+    wire [31:0] sat_operand;
+    arm_shifter u_sat_shifter (
+        .data      (ra_data),
+        .stype     (sat_stype),
+        .simm      (sat_simm),
+        .sreg      (32'd0),
+        .use_reg   (1'b0),
+        .carry_in  (c_flag),
+        .q         (sat_operand),
+        .carry_out (               )
+    );
+
+    // SatQ clamp helpers, each returning {sat, result[31:0]}.  The negative
+    // branch of SignedSatQ flips the sign bit so every comparison is an
+    // unsigned compare of same-sign values (avoids the mixed-sign coercion
+    // trap that burned signed division earlier).
+    function [32:0] sat_signed_q(input [31:0] x, input [5:0] bits);
+        reg [31:0] maxp, minn;
+        reg        neg, in_range;
+        begin
+            maxp     = (32'd1 << (bits - 6'd1)) - 32'd1;  // 2^(bits-1) - 1
+            minn     = ~maxp;                             // -2^(bits-1)
+            neg      = x[31];
+            in_range = neg ? ((x ^ 32'h8000_0000) >= (minn ^ 32'h8000_0000))
+                           : (x <= maxp);
+            if (in_range)          sat_signed_q = {1'b0, x};
+            else if (neg)          sat_signed_q = {1'b1, minn};
+            else                   sat_signed_q = {1'b1, maxp};
+        end
+    endfunction
+
+    function [32:0] sat_unsigned_q(input [31:0] x, input [5:0] bits);
+        reg [31:0] maxu;
+        begin
+            maxu = (32'd1 << bits) - 32'd1;               // 2^bits - 1
+            if (x <= maxu)         sat_unsigned_q = {1'b0, x};   // 0 <= x
+            else if (x[31])        sat_unsigned_q = {1'b1, 32'd0}; // negative
+            else                   sat_unsigned_q = {1'b1, maxu};  // too big
+        end
+    endfunction
+
+    wire [32:0] sat_q      = sat_usat ? sat_unsigned_q(sat_operand, sat_to)
+                                      : sat_signed_q(sat_operand, sat_to);
+    wire        sat_flag   = sat_q[32];
+    wire [31:0] sat_result = sat_q[31:0];
+
     // Execute-cycle writeback result.
-    wire [31:0] exec_result = (d_res_cls == 3'd1) ? mul_result :
-                              (d_res_cls == 3'd2) ? ext_result :
-                              (d_res_cls == 3'd3) ? {16'd0, mov_imm16} :
-                              (d_res_cls == 3'd4) ? {mov_imm16, ra_data[15:0]} :
-                              (d_res_cls == 3'd5) ? mi_imm32 :
-                              (d_res_cls == 3'd6) ? ~mi_imm32 :
-                              (d_res_cls == 3'd7) ? bf_result :
+    wire [31:0] exec_result = (d_res_cls == 4'd1) ? mul_result :
+                              (d_res_cls == 4'd2) ? ext_result :
+                              (d_res_cls == 4'd3) ? {16'd0, mov_imm16} :
+                              (d_res_cls == 4'd4) ? {mov_imm16, ra_data[15:0]} :
+                              (d_res_cls == 4'd5) ? mi_imm32 :
+                              (d_res_cls == 4'd6) ? ~mi_imm32 :
+                              (d_res_cls == 4'd7) ? bf_result :
+                              (d_res_cls == 4'd8) ? sat_result :
                               alu_result;
 
     // Load/store address: base + offset.  The 32-bit register form shifts
@@ -648,6 +720,7 @@ module arm_core (
         d_pc_write   = 1'b0;
         d_res_cls    = 3'd0;
         d_bf_sel     = 2'd0;
+        d_sat_en     = 1'b0;
         d_ext_op     = 3'd0;
         rd_a         = 4'd0;
         rd_b         = 4'd0;
@@ -1763,6 +1836,31 @@ module arm_core (
                     if (ir[3:0] == 4'd13 || ir[3:0] == 4'd15 || bf_ovf)
                         cls = CLS_UNDEF;              // n in {13,15} / overflow
                 end
+            end else if (ir[15:11] == 5'b11110 && ir[10] == 1'b0 &&
+                          ir[9] == 1'b1 && ir[8] == 1'b1 &&
+                          ir[6] == 1'b0 && ir[4] == 1'b0) begin
+                // ---- data processing (saturating), Table A5-12 ----
+                // ir[8:4] = 1 u 0 s 0 with usat = ir[7] and sh = ir[5] both
+                // free: SSAT (ir[7]=0) / USAT (ir[7]=1), each LSL (ir[5]=0)
+                // or ASR (ir[5]=1) — see the sat_* wire block for the field
+                // semantics.  No N/Z/C/V flags — only the sticky APSR.Q on
+                // saturation — and no IT restrictions.  UNPREDICTABLE corners
+                // become UNDEF halts (file-header convention): d/n in {13,15};
+                // ASR #0 (sh && imm3:imm2==0 — the HaveDSPExt redirect to
+                // SSAT16/USAT16, UNDEFINED here).  gas rejects d/n in {13,15}
+                // and rewrites "asr #0" to "lsl #0", so only hand encoding
+                // reaches the ASR-#0 corner.
+                cls       = CLS_ALU;
+                rd_a      = ir[3:0];        // Rn: the operand register
+                d_rd      = ir2[11:8];      // Rd: destination
+                d_wr_en   = 1'b1;
+                d_setflags= 1'b0;
+                d_res_cls = 4'd8;
+                d_sat_en  = 1'b1;
+                if (ir2[11:8] == 4'd13 || ir2[11:8] == 4'd15 ||
+                    ir[3:0] == 4'd13 || ir[3:0] == 4'd15 ||
+                    (sat_sh && sat_simm == 5'd0))
+                    cls = CLS_UNDEF;
             end else if (ir[15:11] == 5'b11110 && mi_op_ok) begin
                 // ---- data processing (modified immediate), Table A5-10 ----
                 // Aliases share the shell (see the wire-block comment): the
@@ -2262,6 +2360,7 @@ module arm_core (
             z_flag       <= 1'b0;
             c_flag       <= 1'b0;
             v_flag       <= 1'b0;
+            q_flag       <= 1'b0;
             halt_cause_r <= HALT_NONE;
             epc_r        <= 32'd0;
             ir_r         <= 16'd0;
@@ -2498,6 +2597,10 @@ module arm_core (
                             if (d_wC) c_flag <= d_c_exp ? mi_carry : alu_carry;
                             if (d_wV) v_flag <= alu_ovf;
                         end
+                        // SSAT/USAT saturation sets the sticky APSR.Q (step
+                        // 13).  Q is only cleared by reset or MSR (phase 8).
+                        if (d_sat_en && sat_flag)
+                            q_flag <= 1'b1;
                     end
                 end
                 state <= nxt;

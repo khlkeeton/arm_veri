@@ -66,6 +66,11 @@
 @   [15] bit-field data processing: SBFX/UBFX/BFI/BFC (sign/zero
 @                                     extension, mid-register
 @                                     insert/clear, flag immunity).
+@   [16] SSAT/USAT saturating data processing (signed/unsigned clamp
+@                                     corners, the #1/#32 and #0
+@                                     extremes, the optional LSL
+@                                     shift, and flag immunity — no
+@                                     N/Z/C/V writes).
 @
 @ Unconditional B/BL .W (T4) are decoded since step [A]; conditional
 @ B<cond>.W (T3) joined in step [14].  Blocks [1]-[13] predate T3 and
@@ -73,7 +78,7 @@
 @ branches: blocks [1]-[5] share .Lfailtr, block [6] uses local
 @ .L6a/.L6b/.L6c, block [9] uses .L9ta-.L9tf and block [10] uses
 @ .L10ta-.L10te. Each trampoline hops to fail with a plain 16-bit B
-@ (11-bit offset, +-2048).  Blocks [14]-[15] postdate T3 and branch to
+@ (11-bit offset, +-2048).  Blocks [14]-[16] postdate T3 and branch to
 @ fail with .w (T3) directly, so no trampolines.  The far entry jump
 @ (b.w .Lmain) is the only other pre-step-14 32-bit branch.
 @
@@ -1230,6 +1235,59 @@ reset:
     movs  r1, #5
     cmp   r0, r1                 @ Z=1 -> NE false
     bfi   r2, r1, #0, #32        @ r2 = 5, flags untouched
+    bne.w fail                   @ NE still false -> not taken (correct)
+    b     .L16
+.L16:
+    @ ---- [16] SSAT/USAT: saturating data processing (step 13) ----
+    @ hw1 = 11110 0 1 1 u 0 s 0 Rn, hw2 = 0 imm3 Rd imm2 0 sat_imm, with
+    @ usat=u=ir[7], sh=s=ir[5].  saturate_to = sat_imm+1 for SSAT (user
+    @ imm 1-32) and sat_imm for USAT (user imm 0-31); the shift is
+    @ imm3:imm2 as LSL/ASR (ASR #0 is UNDEF — the HaveDSPExt SSAT16/
+    @ USAT16 redirect).  No N/Z/C/V writes, only the sticky APSR.Q on
+    @ saturation (tb_core s69/s69b/s70 cover Q and the UNDEF corners via
+    @ q_flag); this block proves the decode and result paths on the SoC
+    @ 32-bit fetch path.  Fail branches use .w (T3), per step 11+.
+    @ 16a: SSAT clamps a positive overflow to 2^(N-1)-1.
+    movw  r1, #0xFFFF
+    movt  r1, #0x7FFF            @ r1 = 0x7FFFFFFF
+    ssat  r2, #8, r1             @ clamp to [-128,127] -> 127
+    movw  r3, #0x7F
+    cmp   r2, r3
+    bne.w fail
+    @ 16b: SSAT clamps a negative overflow to -2^(N-1).
+    movw  r4, #0
+    movt  r4, #0x8000            @ r4 = 0x80000000 = -2^31
+    ssat  r5, #8, r4             @ -> -128
+    movw  r3, #0xFF80
+    movt  r3, #0xFFFF            @ r3 = 0xFFFFFF80
+    cmp   r5, r3
+    bne.w fail
+    @ 16c: USAT clamps a negative operand to 0.
+    usat  r7, #8, r4             @ -2^31 -> 0
+    cmp   r7, #0
+    bne.w fail
+    @ 16d: USAT clamps a positive overflow to 2^N-1.
+    usat  r7, #8, r1             @ 0x7FFFFFFF -> 255
+    cmp   r7, #255
+    bne.w fail
+    @ 16e: SSAT #32 is the identity (full signed range).
+    ssat  r8, #32, r1            @ -> 0x7FFFFFFF unchanged
+    cmp   r8, r1
+    bne.w fail
+    @ 16f: USAT #0 saturates everything to 0.
+    usat  r9, #0, r1             @ -> 0
+    cmp   r9, #0
+    bne.w fail
+    @ 16g: the optional shift applies before saturating (lsl #1).
+    movw  r10, #0x4000           @ r10 = 16384
+    ssat  r11, #8, r10, lsl #1   @ 32768 -> 127
+    cmp   r11, #127
+    bne.w fail
+    @ 16h: no N/Z/C/V writes — cmp 7,7 sets Z=1 (NE false), an in-range
+    @ SSAT runs, and bne.w stays not-taken.
+    movs  r0, #7
+    cmp   r0, #7                 @ Z=1 -> NE false
+    ssat  r2, #8, r0             @ result 7, flags untouched
     bne.w fail                   @ NE still false -> not taken (correct)
     b     .L8d
 .L8d:
