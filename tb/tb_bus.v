@@ -23,7 +23,11 @@
 //      write-1-to-set/clear enable+pending policy with byte/halfword
 //      lanes, STIR pends and ignores unimplemented lines, IPR priority
 //      bit masking, unimplemented NVIC registers error.
-//  11. rvalid is asserted for exactly one cycle per request.
+//  11. SCB control registers (phase 7a): ICSR pend set/clear/both +
+//      ISRPENDING live, VTOR TBLOFF, AIRCR VECTKEY gating + PRIGROUP +
+//      SYSRESETREQ one-cycle pulse resetting the SCS, SCR/CCR/SHPR/
+//      SHCSR/CPACR field behaviour; fault-status offsets error.
+//  12. rvalid is asserted for exactly one cycle per request.
 // =============================================================================
 `timescale 1ns / 1ps
 `default_nettype none
@@ -33,8 +37,12 @@ module tb_bus;
     reg clk = 1'b0;
     always #5 clk = ~clk;
 
-    // SCS reset (tb_core/tb_soc share it with the core reset).
-    reg rst_n = 1'b0;
+    // SCS reset (tb_core/tb_soc share it with the core reset).  The SCS
+    // can also request a local reset itself (AIRCR.SYSRESETREQ, phase
+    // 7a): sysreset_req pulses for one cycle and gates rst_n low.
+    reg  tb_rst_n = 1'b0;
+    wire sysreset_req;
+    wire rst_n = tb_rst_n & ~sysreset_req;
 
     // ---- master signals ----
     reg         m_req;
@@ -157,7 +165,8 @@ module tb_bus;
         .rdata  (scs_rdata),
         .rvalid (scs_rvalid),
         .error  (scs_error),
-        .tick   (scs_tick)
+        .tick   (scs_tick),
+        .sysreset_req (sysreset_req)
     );
 
     // ---- bookkeeping ----
@@ -256,9 +265,9 @@ module tb_bus;
         m_strb  = 4'b0000;
 
         // Hold the SCS in reset for a few idle cycles, then release it.
-        rst_n = 1'b0;
+        tb_rst_n = 1'b0;
         repeat (4) @(negedge clk);
-        rst_n = 1'b1;
+        tb_rst_n = 1'b1;
 
         // --- 1. ROM reads (vector-table-like image) ---
         check_read(32'h00000000, 32'h20001000, 1'b0, "rom word0 (initial SP)");
@@ -337,8 +346,7 @@ module tb_bus;
         // Unimplemented SCS offsets error: reserved-register accesses are
         // UNPREDICTABLE per spec; a bus error is this SoC's deterministic
         // choice until the phase that implements the register.
-        check_read(32'hE000E000, 32'h00000000, 1'b1, "scs ICSR offset (phase 7)");
-        check_read(32'hE000ED04, 32'h00000000, 1'b1, "scs reserved offset");
+        check_read(32'hE000E000, 32'h00000000, 1'b1, "scs reserved offset 0x000");
         check_read(32'hE000EFFF, 32'h00000000, 1'b1, "scs window top");
         check_write(32'hE000E020, 32'h12345678, 4'hF, 1'b1,
                     "scs unimplemented write errors");
@@ -492,7 +500,133 @@ module tb_bus;
         check_read(32'hE000E340, 32'h00000000, 1'b1, "nvic reserved gap 0x340");
         check_read(32'hE000E5F0, 32'h00000000, 1'b1, "nvic reserved gap 0x5F0");
 
-        // --- 11. rvalid single-cycle timing ---
+        // --- 11. SCB control registers (0xE000ED04-0xED24, 0xED88,
+        //        phase 7a) ---
+        // ICSR: pend set/clear, both-in-one-write (clear wins), live
+        // ISRPENDING, NMIPENDSET store.
+        check_read(32'hE000ED04, 32'h00000000, 1'b0, "scb icsr reset");
+        check_write(32'hE000ED04, 32'h10000000, 4'hF, 1'b0, "icsr pendsvset");
+        check_read (32'hE000ED04, 32'h10000000, 1'b0, "icsr pendsv set (rest 0)");
+        check_write(32'hE000ED04, 32'h08000000, 4'hF, 1'b0, "icsr pendsvclr");
+        check_read (32'hE000ED04, 32'h00000000, 1'b0, "icsr pendsv cleared");
+        check_write(32'hE000ED04, 32'h18000000, 4'hF, 1'b0, "icsr pendsv set+clr");
+        check_read (32'hE000ED04, 32'h00000000, 1'b0, "icsr set+clr: clear wins");
+        check_write(32'hE000ED04, 32'h04000000, 4'hF, 1'b0, "icsr pendstset");
+        check_read (32'hE000ED04, 32'h04000000, 1'b0, "icsr pendst set");
+        check_write(32'hE000ED04, 32'h02000000, 4'hF, 1'b0, "icsr pendstclr");
+        check_read (32'hE000ED04, 32'h00000000, 1'b0, "icsr pendst cleared");
+        check_write(32'hE000ED04, 32'h06000000, 4'hF, 1'b0, "icsr pendst set+clr");
+        check_read (32'hE000ED04, 32'h00000000, 1'b0, "icsr pendst set+clr: clear wins");
+        // ISRPENDING reads the live NVIC pending state.
+        check_write(32'hE000E200, 32'h00000001, 4'hF, 1'b0, "ispr0 set 1 (isrpending)");
+        check_read (32'hE000ED04, 32'h00400000, 1'b0, "icsr isrpending live");
+        check_write(32'hE000E280, 32'hFFFFFFFF, 4'hF, 1'b0, "icpr0 clear all (isrpending)");
+        check_read (32'hE000ED04, 32'h00000000, 1'b0, "icsr isrpending cleared");
+        // NMIPENDSET stores; writing 0 has no effect.  (No way to clear
+        // it without the exception model — test last.)
+        check_write(32'hE000ED04, 32'h80000000, 4'hF, 1'b0, "icsr nmipendset");
+        check_read (32'hE000ED04, 32'h80000000, 1'b0, "icsr nmipend set");
+        check_write(32'hE000ED04, 32'h00000000, 4'hF, 1'b0, "icsr write 0 (no effect)");
+        check_read (32'hE000ED04, 32'h80000000, 1'b0, "icsr nmipend unchanged by 0");
+        // VTOR: TBLOFF[31:7] read/write, bits[6:0] RAZ/WI.
+        check_read(32'hE000ED08, 32'h00000000, 1'b0, "vtor reset");
+        check_write(32'hE000ED08, 32'h1FFFFF80, 4'hF, 1'b0, "vtor write");
+        check_read (32'hE000ED08, 32'h1FFFFF80, 1'b0, "vtor readback");
+        check_write(32'hE000ED08, 32'h0000007F, 4'hF, 1'b0, "vtor low bits");
+        check_read (32'hE000ED08, 32'h00000000, 1'b0, "vtor bits[6:0] RAZ");
+        check_write(32'hE000ED08, 32'hFFFFFFFF, 4'hF, 1'b0, "vtor all ones");
+        check_read (32'hE000ED08, 32'hFFFFFF80, 1'b0, "vtor TBLOFF[31:7] only");
+        // AIRCR: VECTKEYSTAT reads 0xFA05, ENDIANNESS 0, PRIGROUP reset
+        // 0; unkeyed writes ignored; keyed writes update PRIGROUP.
+        check_read(32'hE000ED0C, 32'hFA050000, 1'b0, "aircr reset (keystat+le+grp0)");
+        check_write(32'hE000ED0C, 32'h00000700, 4'hF, 1'b0, "aircr unkeyed write");
+        check_read (32'hE000ED0C, 32'hFA050000, 1'b0, "aircr unkeyed ignored");
+        check_write(32'hE000ED0C, 32'h12340700, 4'hF, 1'b0, "aircr wrong key");
+        check_read (32'hE000ED0C, 32'hFA050000, 1'b0, "aircr wrong key ignored");
+        check_write(32'hE000ED0C, 32'h05FA0700, 4'hF, 1'b0, "aircr keyed prigroup 7");
+        check_read (32'hE000ED0C, 32'hFA050700, 1'b0, "aircr prigroup set");
+        check_write(32'hE000ED0C, 32'h05FA0000, 4'hF, 1'b0, "aircr keyed prigroup 0");
+        check_read (32'hE000ED0C, 32'hFA050000, 1'b0, "aircr prigroup cleared");
+        // SYSRESETREQ: an unkeyed write must not pulse; a keyed write
+        // pulses sysreset_req for exactly one cycle and resets the SCS
+        // state (ISER0 set before the write reads 0 after it).
+        @(negedge clk);
+        m_req   = 1'b1;
+        m_addr  = 32'hE000ED0C;
+        m_we    = 1'b1;
+        m_wdata = 32'h00000004;
+        m_strb  = 4'hF;
+        @(negedge clk);                 // response cycle
+        checks = checks + 1;
+        if (sysreset_req !== 1'b0)
+            fail("aircr: unkeyed sysresetreq pulsed");
+        m_req = 1'b0;
+        check_write(32'hE000E100, 32'h00000005, 4'hF, 1'b0, "iser0 set 5 (sysreset seq)");
+        @(negedge clk);
+        m_req   = 1'b1;
+        m_addr  = 32'hE000ED0C;
+        m_we    = 1'b1;
+        m_wdata = 32'h05FA0004;
+        m_strb  = 4'hF;
+        @(negedge clk);                 // response cycle: pulse high
+        checks = checks + 1;
+        if (sysreset_req !== 1'b1)
+            fail("aircr: sysresetreq did not pulse");
+        @(negedge clk);                 // one cycle later: pulse gone
+        checks = checks + 1;
+        if (sysreset_req !== 1'b0)
+            fail("aircr: sysresetreq pulse not one cycle wide");
+        m_req = 1'b0;
+        check_read(32'hE000E100, 32'h00000000, 1'b0,
+                   "aircr sysresetreq reset cleared iser0");
+        // SCR: SEVONPEND/SLEEPDEEP/SLEEPONEXIT stored, rest RAZ/WI.
+        check_read(32'hE000ED10, 32'h00000000, 1'b0, "scr reset");
+        check_write(32'hE000ED10, 32'hFFFFFFFF, 4'hF, 1'b0, "scr write all ones");
+        check_read (32'hE000ED10, 32'h00000016, 1'b0, "scr masked readback 0x16");
+        check_write(32'hE000ED10, 32'h00000016, 4'hF, 1'b0, "scr write 0x16");
+        check_read (32'hE000ED10, 32'h00000016, 1'b0, "scr readback");
+        check_write(32'hE000ED10, 32'h00000000, 4'hF, 1'b0, "scr write 0");
+        check_read (32'hE000ED10, 32'h00000000, 1'b0, "scr cleared");
+        // CCR: reset 0x200 (STKALIGN=1, Arm recommendation); implemented
+        // bits 0x319; rest RAZ/WI.
+        check_read(32'hE000ED14, 32'h00000200, 1'b0, "ccr reset (stkalign=1)");
+        check_write(32'hE000ED14, 32'hFFFFFFFF, 4'hF, 1'b0, "ccr write all ones");
+        check_read (32'hE000ED14, 32'h00000319, 1'b0, "ccr masked readback 0x319");
+        check_write(32'hE000ED14, 32'h00000000, 4'hF, 1'b0, "ccr write 0");
+        check_read (32'hE000ED14, 32'h00000000, 1'b0, "ccr cleared");
+        // SHPR1-3: 3 priority bits per field, byte-lane writes.
+        check_read(32'hE000ED18, 32'h00000000, 1'b0, "shpr1 reset");
+        check_write(32'hE000ED18, 32'h12345678, 4'hF, 1'b0, "shpr1 write 0x12345678");
+        check_read (32'hE000ED18, 32'h00204060, 1'b0, "shpr1 masks to bits[7:5]");
+        check_write(32'hE000ED18, 32'h00000037, 4'b0001, 1'b0, "shpr1 byte lane0 write");
+        check_read (32'hE000ED18, 32'h00204020, 1'b0, "shpr1 lane0 effect");
+        check_read(32'hE000ED1C, 32'h00000000, 1'b0, "shpr2 reset");
+        check_write(32'hE000ED20, 32'hE0E0E0E0, 4'hF, 1'b0, "shpr3 write");
+        check_read (32'hE000ED20, 32'hE0E0E0E0, 1'b0, "shpr3 readback");
+        // SHCSR: enables/pendings/actives stored, reserved RAZ/WI.
+        check_read(32'hE000ED24, 32'h00000000, 1'b0, "shcsr reset");
+        check_write(32'hE000ED24, 32'hFFFFFFFF, 4'hF, 1'b0, "shcsr write all ones");
+        check_read (32'hE000ED24, 32'h0007FD8B, 1'b0, "shcsr masked readback");
+        check_write(32'hE000ED24, 32'h00070000, 4'hF, 1'b0, "shcsr enables only");
+        check_read (32'hE000ED24, 32'h00070000, 1'b0, "shcsr enables readback");
+        check_write(32'hE000ED24, 32'h00000000, 4'hF, 1'b0, "shcsr write 0");
+        check_read (32'hE000ED24, 32'h00000000, 1'b0, "shcsr cleared");
+        // CPACR: RAZ/WI (no coprocessor).
+        check_read(32'hE000ED88, 32'h00000000, 1'b0, "cpacr raz");
+        check_write(32'hE000ED88, 32'hFFFFFFFF, 4'hF, 1'b0, "cpacr write ignored");
+        check_read (32'hE000ED88, 32'h00000000, 1'b0, "cpacr still zero");
+        // Fault-status / debug offsets: phase 7b / out of scope -> error.
+        check_read(32'hE000ED28, 32'h00000000, 1'b1, "cfsr (phase 7b)");
+        check_read(32'hE000ED2C, 32'h00000000, 1'b1, "hfsr (phase 7b)");
+        check_read(32'hE000ED30, 32'h00000000, 1'b1, "dfsr (debug o/s)");
+        check_read(32'hE000ED34, 32'h00000000, 1'b1, "mmfar (phase 7b)");
+        check_read(32'hE000ED38, 32'h00000000, 1'b1, "bfar (phase 7b)");
+        check_read(32'hE000ED3C, 32'h00000000, 1'b1, "afsr (phase 7b)");
+        check_read(32'hE000ED40, 32'h00000000, 1'b1, "scb reserved 0xED40");
+        check_read(32'hE000ED84, 32'h00000000, 1'b1, "scb reserved 0xED84");
+        check_read(32'hE000ED8C, 32'h00000000, 1'b1, "scb reserved 0xED8C");
+
+        // --- 12. rvalid single-cycle timing ---
         @(negedge clk);
         m_req = 1'b1; m_addr = 32'h20000000; m_we = 1'b0; m_strb = 4'b0000;
         @(negedge clk);

@@ -24,3 +24,4 @@ S|coverage32|sw/tests/coverage32.s|
 S|cpuid|sw/tests/cpuid.s|
 S|systick|sw/tests/systick.s|
 S|nvic|sw/tests/nvic.s|
+S|scb|sw/tests/scb.s|

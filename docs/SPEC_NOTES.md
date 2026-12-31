@@ -123,6 +123,36 @@ extension this SoC makes it RAZ/WI.  STIR (§B3.2.26, `0xE000EF00`): WO,
 wdata[8:0]=INTID (exception number − 16), same effect as setting the
 matching ISPR bit; unimplemented INTIDs ignored.
 
+SCB control registers (§B3.2.4–13 + §B3.2.20, implemented step 21,
+phase 7a):
+
+* ICSR: PENDSVSET/PENDSTSET set, PENDSVCLR/PENDSTCLR clear; set+clr in
+  one write is UNPREDICTABLE — this design: clear wins (set applied
+  before clear).  NMIPENDSET stores.  ISRPENDING = live OR of the NVIC
+  pending state.  VECTACTIVE/VECTPENDING/RETTOBASE/ISRPREEMPT read 0
+  until the exception model (phase 7b).
+* VTOR: TBLOFF[31:7] RW, bits[6:0] RAZ/WI, reset 0; full [31:7] range
+  implemented (spec allows RAZ/WI-ing top bits — not done here).
+* AIRCR: keyed writes only (VECTKEY 0x05FA, else ignored); reads return
+  VECTKEYSTAT 0xFA05; ENDIANNESS reads 0 (little-endian only);
+  PRIGROUP[10:8] RW reset 0; SYSRESETREQ[2] WO → one-cycle
+  sysreset_req pulse (testbenches gate rst_n with it — a real local
+  reset); VECTCLRACTIVE/VECTRESET UNPREDICTABLE outside Debug halt →
+  ignored (never in Debug state here).
+* SCR: SEVONPEND[4]/SLEEPDEEP[2]/SLEEPONEXIT[1] stored, rest RAZ/WI
+  (sleep not implemented; SLEEPDEEP is a stored hint).
+* CCR: RW bits STKALIGN[9] (reset 1, Arm recommendation),
+  BFHFNMIGN[8], DIV_0_TRP[4], UNALIGN_TRP[3], USERSETMPEND[1],
+  NONBASETHRDENA[0] (mask 0x319, reset 0x200); BP/IC/DC RAZ/WI (no
+  predictor/caches).
+* SHPR1–3: 3 priority bits per field (bits[7:5] of each byte, as the
+  NVIC IPRs); byte/halfword/word accessible → strobe lanes; reset 0.
+* SHCSR: enables [18:16], pendings [15:12], actives [11:10,8,7,3,1:0]
+  stored RW (mask 0x7FD8B, reset 0); hardware updates land with 7b.
+* CPACR: RAZ/WI (no coprocessor).
+* Deferred to phase 7b (with the fault model): CFSR/HFSR/DFSR/MMFAR/
+  BFAR/AFSR at `0xE000ED28`–`0xE000ED3C` — error until then.
+
 ## 6. SysTick (§B3.3)
 
 | Address | Register |

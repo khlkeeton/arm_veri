@@ -30,7 +30,12 @@ module tb_soc;
 
     // ---- clock / reset ----
     reg clk   = 1'b0;
-    reg rst_n = 1'b0;
+    // tb_rst_n is driven by the main initial block; the SCS can also
+    // request a local reset itself (AIRCR.SYSRESETREQ, phase 7a):
+    // sysreset_req pulses for one cycle and gates rst_n low.
+    reg  tb_rst_n = 1'b0;
+    wire sysreset_req;
+    wire rst_n = tb_rst_n & ~sysreset_req;
     always #5 clk = ~clk;
 
     // ---- core <-> bus ----
@@ -152,7 +157,7 @@ module tb_soc;
         .req (scs_req), .addr (scs_addr), .we (scs_we),
         .wdata (scs_wdata), .strb (scs_strb),
         .rdata (scs_rdata), .rvalid (scs_rvalid), .error (scs_error),
-        .tick (scs_tick)
+        .tick (scs_tick), .sysreset_req (sysreset_req)
     );
 
     localparam integer ROM_WORDS  = 65536;   // 256K / 4
@@ -231,10 +236,10 @@ module tb_soc;
         $readmemh(hexfile, u_rom.mem);
 
         // Reset
-        rst_n = 1'b0;
+        tb_rst_n = 1'b0;
         repeat (4) @(negedge clk);
         @(negedge clk);
-        rst_n = 1'b1;
+        tb_rst_n = 1'b1;
 
         // Run until the marker lands, the core halts, or the cap is hit.
         cap  = 4_000_000;

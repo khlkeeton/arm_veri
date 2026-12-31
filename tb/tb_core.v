@@ -114,6 +114,11 @@
 //                /RO state (ICTR, ACTLR, ISER/ISPR/IABR/IPR, STIR) and
 //                the write-1-to-set/clear policy plus IPR priority-bit
 //                masking.
+//   Scenario 80: Phase 7a — SCB control registers through the bus:
+//                reset/RO state (ICSR, VTOR, AIRCR VECTKEYSTAT, SCR,
+//                CCR STKALIGN, SHPR, SHCSR, CPACR) and the ICSR pend
+//                set/clear policy, VTOR TBLOFF, AIRCR VECTKEY gating +
+//                PRIGROUP, SCR/CCR/SHPR/SHCSR field masking.
 //
 // The m_req bus-master protocol (single-cycle request pulses, no rvalid
 // without a request) is monitored continuously.
@@ -127,7 +132,12 @@ module tb_core;
 
     // ---- clock / reset ----
     reg clk   = 1'b0;
-    reg rst_n = 1'b0;
+    // tb_rst_n is driven by do_reset; the SCS can also request a local
+    // reset itself (AIRCR.SYSRESETREQ, phase 7a): sysreset_req pulses
+    // for one cycle and gates rst_n low.
+    reg  tb_rst_n = 1'b0;
+    wire sysreset_req;
+    wire rst_n = tb_rst_n & ~sysreset_req;
     always #5 clk = ~clk;
 
     // ---- core <-> bus ----
@@ -251,7 +261,7 @@ module tb_core;
         .req (scs_req), .addr (scs_addr), .we (scs_we),
         .wdata (scs_wdata), .strb (scs_strb),
         .rdata (scs_rdata), .rvalid (scs_rvalid), .error (scs_error),
-        .tick (scs_tick)
+        .tick (scs_tick), .sysreset_req (sysreset_req)
     );
 
     // Count the SysTick tick pulses (phase 7 NVIC consumes this event);
@@ -379,10 +389,10 @@ module tb_core;
 
     task automatic do_reset;
         begin
-            rst_n = 1'b0;
+            tb_rst_n = 1'b0;
             repeat (3) @(negedge clk);
             @(negedge clk);
-            rst_n = 1'b1;
+            tb_rst_n = 1'b1;
         end
     endtask
 
@@ -3402,6 +3412,131 @@ module tb_core;
                 chk_reg( 4, 32'h0000_0008, "s79b");  // STIR pended irq 3
                 chk_reg( 5, 32'h0000_0000, "s79b");  // ICPR clear-all
                 chk_reg( 6, 32'h0000_0060, "s79b");  // IPR0 bits[7:5] only
+            end
+
+            // s80: phase 7a — SCB control registers through the bus.
+            //      s80a reads the reset/RO state (ICSR=0, VTOR=0,
+            //      AIRCR=0xFA050000 VECTKEYSTAT+little-endian+PRIGROUP0,
+            //      SCR=0, CCR=0x200 STKALIGN, SHPR1=0, SHCSR=0,
+            //      CPACR=0).  s80b exercises the ICSR pend set/clear/
+            //      both policy (clear wins), the VTOR TBLOFF write and
+            //      the AIRCR VECTKEY gating + PRIGROUP.  s80c exercises
+            //      the SCR/CCR/SHPR/SHCSR field masking and CPACR
+            //      RAZ/WI.  (SYSRESETREQ is not exercised here: it
+            //      would reset the core mid-run — tb_bus section 11
+            //      covers it.)  Encodings gas-verified (cortex-m3);
+            //      vectors via mem[0]/mem[1].
+            clear_rom_head;
+            u_rom.mem[0] = 32'h2000_1000;   // initial MSP
+            u_rom.mem[1] = 32'h0000_0009;   // reset vector -> 0x08 | 1
+            poke_hw(32'h08, 16'hF24E); poke_hw(32'h0A, 16'h0900); // movw r9,#0xE000
+            poke_hw(32'h0C, 16'hF2CE); poke_hw(32'h0E, 16'h0900); // movt r9,#0xE000
+            poke_hw(32'h10, 16'hF8D9); poke_hw(32'h12, 16'h1D04); // ldr.w r1,[r9,#0xD04] ICSR
+            poke_hw(32'h14, 16'hF8D9); poke_hw(32'h16, 16'h2D08); // ldr.w r2,[r9,#0xD08] VTOR
+            poke_hw(32'h18, 16'hF8D9); poke_hw(32'h1A, 16'h3D0C); // ldr.w r3,[r9,#0xD0C] AIRCR
+            poke_hw(32'h1C, 16'hF8D9); poke_hw(32'h1E, 16'h4D10); // ldr.w r4,[r9,#0xD10] SCR
+            poke_hw(32'h20, 16'hF8D9); poke_hw(32'h22, 16'h5D14); // ldr.w r5,[r9,#0xD14] CCR
+            poke_hw(32'h24, 16'hF8D9); poke_hw(32'h26, 16'h6D18); // ldr.w r6,[r9,#0xD18] SHPR1
+            poke_hw(32'h28, 16'hF8D9); poke_hw(32'h2A, 16'h7D24); // ldr.w r7,[r9,#0xD24] SHCSR
+            poke_hw(32'h2C, 16'hF8D9); poke_hw(32'h2E, 16'h8D88); // ldr.w r8,[r9,#0xD88] CPACR
+            poke_hw(32'h30, 16'hDF00);             // svc 0
+            do_reset;
+            run_to_halt(300, ok);
+            check(ok, "s80a: no halt within cycle cap");
+            if (ok) begin
+                check(halt_cause === HALT_SVC, "s80a: halt cause != SVC");
+                chk_reg( 1, 32'h0000_0000, "s80a");  // ICSR reset
+                chk_reg( 2, 32'h0000_0000, "s80a");  // VTOR reset
+                chk_reg( 3, 32'hFA05_0000, "s80a");  // AIRCR: keystat+LE+grp0
+                chk_reg( 4, 32'h0000_0000, "s80a");  // SCR reset
+                chk_reg( 5, 32'h0000_0200, "s80a");  // CCR: STKALIGN=1
+                chk_reg( 6, 32'h0000_0000, "s80a");  // SHPR1 reset
+                chk_reg( 7, 32'h0000_0000, "s80a");  // SHCSR reset
+                chk_reg( 8, 32'h0000_0000, "s80a");  // CPACR RAZ
+            end
+
+            clear_rom_head;
+            u_rom.mem[0] = 32'h2000_1000;   // initial MSP
+            u_rom.mem[1] = 32'h0000_0009;   // reset vector -> 0x08 | 1
+            poke_hw(32'h08, 16'hF64E); poke_hw(32'h0A, 16'h5804); // movw r8,#0xED04
+            poke_hw(32'h0C, 16'hF2CE); poke_hw(32'h0E, 16'h0800); // movt r8,#0xE000
+            poke_hw(32'h10, 16'hF64E); poke_hw(32'h12, 16'h5908); // movw r9,#0xED08
+            poke_hw(32'h14, 16'hF2CE); poke_hw(32'h16, 16'h0900); // movt r9,#0xE000
+            poke_hw(32'h18, 16'hF64E); poke_hw(32'h1A, 16'h5A0C); // movw r10,#0xED0C
+            poke_hw(32'h1C, 16'hF2CE); poke_hw(32'h1E, 16'h0A00); // movt r10,#0xE000
+            poke_hw(32'h20, 16'hF240); poke_hw(32'h22, 16'h0100); // movw r1,#0
+            poke_hw(32'h24, 16'hF2C1); poke_hw(32'h26, 16'h0100); // movt r1,#0x1000
+            poke_hw(32'h28, 16'hF8C8); poke_hw(32'h2A, 16'h1000); // str.w r1,[r8] PENDSVSET
+            poke_hw(32'h2C, 16'hF8D8); poke_hw(32'h2E, 16'h2000); // ldr.w r2,[r8] -> 0x10000000
+            poke_hw(32'h30, 16'hF240); poke_hw(32'h32, 16'h0100); // movw r1,#0
+            poke_hw(32'h34, 16'hF6C0); poke_hw(32'h36, 16'h0100); // movt r1,#0x0800
+            poke_hw(32'h38, 16'hF8C8); poke_hw(32'h3A, 16'h1000); // str.w r1,[r8] PENDSVCLR
+            poke_hw(32'h3C, 16'hF8D8); poke_hw(32'h3E, 16'h3000); // ldr.w r3,[r8] -> 0
+            poke_hw(32'h40, 16'hF240); poke_hw(32'h42, 16'h0100); // movw r1,#0
+            poke_hw(32'h44, 16'hF6C1); poke_hw(32'h46, 16'h0100); // movt r1,#0x1800
+            poke_hw(32'h48, 16'hF8C8); poke_hw(32'h4A, 16'h1000); // str.w r1,[r8] set+clr
+            poke_hw(32'h4C, 16'hF8D8); poke_hw(32'h4E, 16'h4000); // ldr.w r4,[r8] -> 0 (clear wins)
+            poke_hw(32'h50, 16'hF64F); poke_hw(32'h52, 16'h7180); // movw r1,#0xFF80
+            poke_hw(32'h54, 16'hF6C1); poke_hw(32'h56, 16'h71FF); // movt r1,#0x1FFF
+            poke_hw(32'h58, 16'hF8C9); poke_hw(32'h5A, 16'h1000); // str.w r1,[r9] VTOR
+            poke_hw(32'h5C, 16'hF8D9); poke_hw(32'h5E, 16'h5000); // ldr.w r5,[r9] -> 0x1FFFFF80
+            poke_hw(32'h60, 16'hF240); poke_hw(32'h62, 16'h7100); // movw r1,#0x0700 (no key)
+            poke_hw(32'h64, 16'hF8CA); poke_hw(32'h66, 16'h1000); // str.w r1,[r10] AIRCR
+            poke_hw(32'h68, 16'hF8DA); poke_hw(32'h6A, 16'h6000); // ldr.w r6,[r10] -> 0xFA050000
+            poke_hw(32'h6C, 16'hF240); poke_hw(32'h6E, 16'h7100); // movw r1,#0x0700
+            poke_hw(32'h70, 16'hF2C0); poke_hw(32'h72, 16'h51FA); // movt r1,#0x05FA (key)
+            poke_hw(32'h74, 16'hF8CA); poke_hw(32'h76, 16'h1000); // str.w r1,[r10] keyed
+            poke_hw(32'h78, 16'hF8DA); poke_hw(32'h7A, 16'h7000); // ldr.w r7,[r10] -> 0xFA050700
+            poke_hw(32'h7C, 16'hDF00);             // svc 0
+            do_reset;
+            run_to_halt(300, ok);
+            check(ok, "s80b: no halt within cycle cap");
+            if (ok) begin
+                check(halt_cause === HALT_SVC, "s80b: halt cause != SVC");
+                chk_reg( 2, 32'h1000_0000, "s80b");  // ICSR PENDSVSET
+                chk_reg( 3, 32'h0000_0000, "s80b");  // cleared by PENDSVCLR
+                chk_reg( 4, 32'h0000_0000, "s80b");  // set+clr: clear wins
+                chk_reg( 5, 32'h1FFF_FF80, "s80b");  // VTOR TBLOFF
+                chk_reg( 6, 32'hFA05_0000, "s80b");  // AIRCR unkeyed ignored
+                chk_reg( 7, 32'hFA05_0700, "s80b");  // AIRCR keyed PRIGROUP=7
+            end
+
+            clear_rom_head;
+            u_rom.mem[0] = 32'h2000_1000;   // initial MSP
+            u_rom.mem[1] = 32'h0000_0009;   // reset vector -> 0x08 | 1
+            poke_hw(32'h08, 16'hF64E); poke_hw(32'h0A, 16'h5810); // movw r8,#0xED10
+            poke_hw(32'h0C, 16'hF2CE); poke_hw(32'h0E, 16'h0800); // movt r8,#0xE000
+            poke_hw(32'h10, 16'hF64E); poke_hw(32'h12, 16'h5914); // movw r9,#0xED14
+            poke_hw(32'h14, 16'hF2CE); poke_hw(32'h16, 16'h0900); // movt r9,#0xE000
+            poke_hw(32'h18, 16'hF64E); poke_hw(32'h1A, 16'h5A18); // movw r10,#0xED18
+            poke_hw(32'h1C, 16'hF2CE); poke_hw(32'h1E, 16'h0A00); // movt r10,#0xE000
+            poke_hw(32'h20, 16'hF64E); poke_hw(32'h22, 16'h5B24); // movw r11,#0xED24
+            poke_hw(32'h24, 16'hF2CE); poke_hw(32'h26, 16'h0B00); // movt r11,#0xE000
+            poke_hw(32'h28, 16'hF64E); poke_hw(32'h2A, 16'h5C88); // movw r12,#0xED88
+            poke_hw(32'h2C, 16'hF2CE); poke_hw(32'h2E, 16'h0C00); // movt r12,#0xE000
+            poke_hw(32'h30, 16'hF64F); poke_hw(32'h32, 16'h71FF); // movw r1,#0xFFFF
+            poke_hw(32'h34, 16'hF6CF); poke_hw(32'h36, 16'h71FF); // movt r1,#0xFFFF
+            poke_hw(32'h38, 16'hF8C8); poke_hw(32'h3A, 16'h1000); // str.w r1,[r8] SCR
+            poke_hw(32'h3C, 16'hF8D8); poke_hw(32'h3E, 16'h2000); // ldr.w r2,[r8] -> 0x16
+            poke_hw(32'h40, 16'hF8C9); poke_hw(32'h42, 16'h1000); // str.w r1,[r9] CCR
+            poke_hw(32'h44, 16'hF8D9); poke_hw(32'h46, 16'h3000); // ldr.w r3,[r9] -> 0x319
+            poke_hw(32'h48, 16'hF8CA); poke_hw(32'h4A, 16'h1000); // str.w r1,[r10] SHPR1
+            poke_hw(32'h4C, 16'hF8DA); poke_hw(32'h4E, 16'h4000); // ldr.w r4,[r10] -> 0xE0E0E0E0
+            poke_hw(32'h50, 16'hF8CB); poke_hw(32'h52, 16'h1000); // str.w r1,[r11] SHCSR
+            poke_hw(32'h54, 16'hF8DB); poke_hw(32'h56, 16'h5000); // ldr.w r5,[r11] -> 0x7FD8B
+            poke_hw(32'h58, 16'hF8CC); poke_hw(32'h5A, 16'h1000); // str.w r1,[r12] CPACR
+            poke_hw(32'h5C, 16'hF8DC); poke_hw(32'h5E, 16'h6000); // ldr.w r6,[r12] -> 0
+            poke_hw(32'h60, 16'hDF00);             // svc 0
+            do_reset;
+            run_to_halt(300, ok);
+            check(ok, "s80c: no halt within cycle cap");
+            if (ok) begin
+                check(halt_cause === HALT_SVC, "s80c: halt cause != SVC");
+                chk_reg( 2, 32'h0000_0016, "s80c");  // SCR masked
+                chk_reg( 3, 32'h0000_0319, "s80c");  // CCR masked
+                chk_reg( 4, 32'hE0E0_E0E0, "s80c");  // SHPR1 bits[7:5]
+                chk_reg( 5, 32'h0007_FD8B, "s80c");  // SHCSR masked
+                chk_reg( 6, 32'h0000_0000, "s80c");  // CPACR RAZ/WI
             end
         end
     endtask
