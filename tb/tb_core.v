@@ -96,6 +96,12 @@
 //                hw2 nibbles and size fields) and the uniform IT-slot
 //                gating across the load/store/block/halt classes
 //                (skipped slots leave no trace; true-slot SVC fires).
+//   Scenario 76: Phase 5 step 17 — the 32-bit UDF row (op=1111111 in the
+//                op1=0x0 control space, "Permanently Undefined", the .W
+//                sibling of 16-bit DE0x): imm4/imm12 are assembly-only and
+//                ignored, a passed condition halts HALT_UDF, and inside an
+//                IT block the uniform gating fires a true slot / skips a
+//                false one (plus the s72e guard re-pointed at HALT_UDF).
 //
 // The m_req bus-master protocol (single-cycle request pulses, no rvalid
 // without a request) is monitored continuously.
@@ -2708,9 +2714,11 @@ module tb_core;
 
             // s72: step-14 UNDEF guards, hand-encoded.  The 32-bit CPS row
             //      (hw2[10:8] != 000), reserved misc opc values, the MSR /
-            //      MRS / UDF / unallocated ops of the op1=0x0 space, and
-            //      the IT-block restrictions (ISB, CSDB, SSBB, PSSBB and
-            //      the T3 branch — bare InITBlock(), unlike T4).
+            //      MRS / unallocated ops of the op1=0x0 space, and the
+            //      IT-block restrictions (ISB, CSDB, SSBB, PSSBB and
+            //      the T3 branch — bare InITBlock(), unlike T4).  (The UDF
+            //      row op=1111111 moved out of this guard set in step 17 —
+            //      it now decodes to HALT_UDF; see s72e / s76.)
             run_hw_image("s72a cps row op1 001", 16'hF3AF, 16'h8100,
                          16'h0000, 16'h0000, 16'h0000, 2, HALT_UNDEF);
             run_hw_image("s72b cps row 8Fx0",    16'hF3AF, 16'h8F00,
@@ -2719,8 +2727,8 @@ module tb_core;
                          16'h0000, 16'h0000, 16'h0000, 2, HALT_UNDEF);
             run_hw_image("s72d misc opc 0000",   16'hF3BF, 16'h8F00,
                          16'h0000, 16'h0000, 16'h0000, 2, HALT_UNDEF);
-            run_hw_image("s72e udf 32-bit",      16'hF7F0, 16'hA0AF,
-                         16'h0000, 16'h0000, 16'h0000, 2, HALT_UNDEF);
+            run_hw_image("s72e udf 32-bit dec",  16'hF7F0, 16'hA0AF,
+                         16'h0000, 16'h0000, 16'h0000, 2, HALT_UDF);
             run_hw_image("s72f mrs op 0111110",  16'hF3EF, 16'h8000,
                          16'h0000, 16'h0000, 16'h0000, 2, HALT_UNDEF);
             run_hw_image("s72g msr op 0111000",  16'hF380, 16'h8000,
@@ -3066,6 +3074,27 @@ module tb_core;
                 check(halt_cause === HALT_SVC, "s75b: halt cause != SVC");
                 chk_reg( 1, 32'h0000_0000, "s75b");  // movs r1,#7 never ran
             end
+
+            // s76: step-17 — the 32-bit UDF row (op = 1111111 in the
+            //      op1=0x0 control space, "Permanently Undefined", the .W
+            //      sibling of the 16-bit DE0x row).  imm4 = hw1[3:0] and
+            //      imm12 = hw2[11:0] are assembly-only and ignored by
+            //      hardware, and the row is selected by op alone, so any
+            //      imm decodes.  A passed condition halts with HALT_UDF;
+            //      inside an IT block the uniform step-16 gating applies —
+            //      a true slot fires, a false slot is skipped with no halt
+            //      (s76d reaching the trailing SVC also proves ITSTATE
+            //      advanced, else the SVC would be skipped too).  Flags
+            //      reset to Z=0, so `it ne` is a true slot and `it eq` a
+            //      false one with no preceding cmp.
+            run_hw_image("s76a udf.w imm0",      16'hF7F0, 16'hA000,
+                         16'h0000, 16'h0000, 16'h0000, 2, HALT_UDF);
+            run_hw_image("s76b udf.w imm FFFF",  16'hF7FF, 16'hAFFF,
+                         16'h0000, 16'h0000, 16'h0000, 2, HALT_UDF);
+            run_hw_image("s76c udf.w true slot", 16'hBF18, 16'hF7F0,
+                         16'hA000, 16'h0000, 16'h0000, 3, HALT_UDF);
+            run_hw_image("s76d udf.w false slot",16'hBF08, 16'hF7F0,
+                         16'hA000, 16'hDF00, 16'h0000, 4, HALT_SVC);
         end
     endtask
 

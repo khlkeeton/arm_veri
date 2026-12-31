@@ -1507,7 +1507,8 @@ module arm_core (
         //     transfers (LDM/LDMIA, STM/STMIA, LDMDB, STMDB).  See the
         //     arm itself and docs/ENCODINGS.md.
         // Every other 32-bit encoding stays UNDEFINED until a later phase
-        // (SSAT/USAT saturating ops, MSR/MRS/hints/UDF, ...).
+        // (MSR/MRS system instructions — phase 8 — and the reserved or
+        // unallocated rows; hints, misc control and UDF are decoded).
         // ====================================================================
         default: begin
             if (ir[15:11] == 5'b11101 && ir[10] == 1'b0 && ir[6] == 1'b0 &&
@@ -1831,9 +1832,10 @@ module arm_core (
                 // it hw2[12] picks T4 (B/BL .W) from T3 (B<c>.W).
                 if (ir2[12] == 1'b1) begin
                     // ---- B / BL .W (T4) ----
-                    // B: ir2[14]==0, BL: ir2[14]==1.  (MSR/MRS/UDF also
-                    // live in this group but stay UNDEF via the T3-space
-                    // arm below; phase 8 owns MSR/MRS.)
+                    // B: ir2[14]==0, BL: ir2[14]==1.  (MSR/MRS also live
+                    // in this group but stay UNDEF via the T3-space arm
+                    // below; phase 8 owns MSR/MRS.  UDF (1111111) decodes
+                    // to HALT_UDF — step 17.)
                     // B/BL .W is UNPREDICTABLE inside a non-last IT slot
                     // -> UNDEF.
                     if (in_it && !last_in_it) begin
@@ -1858,9 +1860,10 @@ module arm_core (
                     // the "Related encodings" control space (B page A7-205,
                     // Table A5-13): op = ir[10:4] then selects hints
                     // (0111010), misc control (0111011), MSR (011100x),
-                    // MRS (011111x) or UDF (1111111).  MSR/MRS are phase 8;
-                    // everything not decoded here (incl. op1=010 rows and
-                    // unallocated ops) stays UNDEF.
+                    // MRS (011111x) or UDF (1111111).  UDF halts with
+                    // HALT_UDF (step 17); MSR/MRS are phase 8; everything
+                    // not decoded here (incl. op1=010 rows and unallocated
+                    // ops) stays UNDEF.
                     if (ir[9:7] == 3'b111) begin
                         case (ir[10:4])
                         7'b0111010: begin
@@ -1916,7 +1919,19 @@ module arm_core (
                             default: cls = CLS_UNDEF;  // reserved opc
                             endcase
                         end
-                        default: cls = CLS_UNDEF;  // MSR / MRS / UDF / unalloc
+                        7'b1111111: begin           // UDF (T2 .W), step 17:
+                            // Permanently Undefined — the 32-bit sibling of
+                            // the 16-bit DE0x row.  imm4 = hw1[3:0] and
+                            // imm12 = hw2[11:0] are for assembly only and
+                            // ignored by hardware, and the row is selected
+                            // by op alone, so they need no decode.  A
+                            // ConditionPassed() guard applies (the uniform
+                            // IT gating skips a false slot); a passed slot
+                            // halts with HALT_UDF, same as 16-bit UDF.
+                            d_halt_cause = HALT_UDF;
+                            cls          = CLS_HALT;
+                        end
+                        default: cls = CLS_UNDEF;  // MSR / MRS / unalloc
                         endcase
                     end else if (in_it) begin
                         cls = CLS_UNDEF;           // T3 branch in IT block

@@ -1177,7 +1177,7 @@ legal, so the dispatch must never gate on it.
 In the control space `ir[9:7]==111` (cond 111x — the B page's
 "Related encodings" redirect) and `op = ir[10:4]` selects:
 `0111010` hints, `0111011` misc control, `011100x` MSR, `011111x` MRS
-(phase 8), `1111111` UDF, anything else UNDEF. T3 branches keep their
+(phase 8), `1111111` UDF (step 17), anything else UNDEF. T3 branches keep their
 bare `InITBlock()` guard; hints and misc have **no** IT restriction
 except the four below.
 
@@ -1452,12 +1452,61 @@ of `ite eq` is the **NE** slot, so "both slots run" needs `itt eq`;
 (4) LDREX/STREX/CLREX are permitted in IT blocks — none of the seven
 pages carries a bare `InITBlock()` restriction.
 
+### 32-bit UDF row — op `1111111` (phase 5 step 17)
+
+The op1 = `0x0` control space (step 14) allocates `1111111` to **UDF**
+("Permanently Undefined", A7.7.194) — the 32-bit `.W` sibling of the
+16-bit `DE0x` row, already decoded.  Step 14 left it UNDEF; step 17
+decodes it.  Encoding T2: `hw1 = 11110 1 111 11 imm4[3:0]` (`F7F0 |
+imm4`), `hw2 = 1010 imm12[11:0]` (`A000 | imm12`), with
+`imm32 = ZeroExtend(imm4:imm12, 32)`.  The immediate is **for assembly
+and disassembly only and ignored by hardware**, and the row is selected
+by `op = ir[10:4] == 1111111` alone (the `ir[9:7]==111` control-space
+redirect is automatic), so `imm4`/`imm12` need no decode and any value
+of either decodes.  There is no `Rd`/`Rn`/`Rm`; the instruction touches
+no register and no flag.
+
+Operation: `if ConditionPassed() then EncodingSpecificOperations();
+UNDEFINED;` — a passed condition raises the Undefined Instruction
+exception.  This core models SVC/BKPT/UDF as halt causes (phase 7 turns
+them into real exceptions), so a passed UDF halts with `HALT_UDF`,
+exactly like the 16-bit row.  There is **no bare `InITBlock()` rule** —
+the `ConditionPassed()` guard applies, so the uniform step-16 IT gating
+skips a false-condition slot (no halt) and fires a true one.
+
+Verified bytes (gas 13.2, cortex-m3):
+
+| instruction | bytes | note |
+|-------------|-------|------|
+| `udf #0` / `udf #0x5a` | `de00` / `de5a` | 16-bit T1, imm8 (already decoded) |
+| `udf.w #0` | `f7f0 a000` | imm4=0, imm12=0 |
+| `udf.w #0x1234` | `f7f1 a234` | imm4=1 → hw1[3:0], imm12=0x234 → hw2[11:0] |
+| `udf #0x1234` | `f7f1 a234` | gas picks the 32-bit form for imm16 without `.W` |
+| `udf.w #0xFFFF` | `f7ff afff` | imm4=0xF, imm12=0xFFF |
+| `udfeq #0` (in `it eq`) | `de00` | gas emits the 16-bit form inside IT blocks |
+
+Ground truth: tb_core s72e (the step-14 "udf 32-bit" guard, re-pointed
+from HALT_UNDEF to HALT_UDF), s76a/b (standalone decode, imm ignored —
+`#0` and `#0xFFFF` both HALT_UDF), s76c (`it ne` true slot fires) and
+s76d (`it eq` false slot skipped — the trailing SVC halts with HALT_SVC,
+which also proves ITSTATE advanced, since a stale `in_it` would skip the
+SVC too).  The 16-bit row stays covered by s3.
+
+Test-authoring traps: (1) gas auto-selects the 32-bit form for any
+imm16 operand — `udf #0x1234` needs no `.W` — but emits the 16-bit
+`de00` for imm8 and inside IT blocks, so the in-IT 32-bit images are
+hand-encoded; (2) the row is selected by `op` alone, so a "wrong" imm
+(e.g. `F7F0 A0AF`, imm12=0xAF) still decodes — s72e relies on this;
+(3) MSR (`011100x`) and MRS (`011111x`) remain UNDEF (phase 8), so the
+control-space `default` arm now reads "MSR / MRS / unalloc".
+
 ### Still UNDEF in the 32-bit space (later phase-5 steps)
 
 Plain binary immediate ops other than ADDW/SUBW/ADR, the bit-field
 family and SSAT/USAT — the remaining unallocated `ir[8:4]` values —
-plus MSR/MRS/UDF and the unallocated ops of the op1 = `0x0` control
-space (op `011100x`, `011111x`, `1111111` and everything else) and the
+plus MSR/MRS and the unallocated ops of the op1 = `0x0` control
+space (op `011100x`, `011111x` and everything else; the UDF row
+`1111111` decoded in step 17) and the
 `1?10` unallocated `ir2` values in the `ir2[15]==1` branch space. The
 decoder's `default` arm UNDEFs all of these.
 
@@ -1474,7 +1523,8 @@ decoder's `default` arm UNDEFs all of these.
   LDMDB/STMDB, the conditional branch B<c>.W T3, the bit-field
   family SBFX/UBFX/BFI/BFC, the saturating ops SSAT/USAT, the
   32-bit hints / miscellaneous control group (NOP.W/YIELD/WFE/WFI/
-  SEV/CSDB/DBG and CLREX/DSB/DMB/ISB/SSBB/PSSBB), the unprivileged
+  SEV/CSDB/DBG and CLREX/DSB/DMB/ISB/SSBB/PSSBB), the 32-bit UDF row
+  (step 17), the unprivileged
   T-variant family LDRBT/LDRHT/LDRT/LDRSBT/LDRSHT/STRT/STRBT/STRHT,
   the exclusive memory family LDREX/LDREXB/LDREXH/STREX/STREXB/STREXH/CLREX with the
   one-tag local exclusive monitor and the uniform IT-slot gating,
