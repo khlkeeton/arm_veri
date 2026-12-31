@@ -80,6 +80,13 @@
 //                blocks) plus the UNDEF guards (the 32-bit CPS row,
 //                reserved opc values, MSR/MRS/UDF/unallocated ops, and
 //                ISB/CSDB/SSBB/PSSBB/T3-branch inside an IT block).
+//   Scenario 73: Phase 5 step 15 — unprivileged T-variant load/store
+//                family (LDRBT/LDRHT/LDRT/LDRSBT/LDRSHT/STRT/STRBT/STRHT:
+//                unindexed add of imm8, no writeback, no post-index;
+//                MemU_unpriv is the privileged path in this MPU-less
+//                model) plus the UNDEF guards (t in {13,15} on every
+//                variant, stores with Rn==15, and the marker 000/010
+//                regressions beside the new marker-110 fall-through).
 //
 // The m_req bus-master protocol (single-cycle request pulses, no rvalid
 // without a request) is monitored continuously.
@@ -1801,9 +1808,11 @@ module tb_core;
 
             // s54: remaining step-7 UNDEF guards: STRH Rn==1111, the
             //      Rt==13 load corners and STRB/STRH Rt==13 (all T2, the
-            //      step-7 space), plus the three unallocated T3 marker
-            //      nibbles: {P,U,W} = 000/010 are UNDEFINED (P==0 && W==0)
-            //      and 110 redirects to LDRBT (out of scope).
+            //      step-7 space), plus the two unallocated T3 marker
+            //      nibbles: {P,U,W} = 000/010 are UNDEFINED (P==0 && W==0).
+            //      The third nibble 1110 was the LDRBT-redirect stub in
+            //      step 8; step 15 turned it into the real T-variant
+            //      space, so s54i now proves marker 110 executes.
             run_hw_image("s54a strh rn15",   16'hF8AF, 16'h0000, 16'h0000,
                          16'h0000, 16'h0000, 2, HALT_UNDEF);
             run_hw_image("s54b ldrh rt13",   16'hF8B1, 16'hD000, 16'h0000,
@@ -1820,8 +1829,13 @@ module tb_core;
                          16'h0000, 16'h0000, 2, HALT_UNDEF);
             run_hw_image("s54h puw 010",     16'hF811, 16'h0A04, 16'h0000,
                          16'h0000, 16'h0000, 2, HALT_UNDEF);
-            run_hw_image("s54i puw 110",     16'hF811, 16'h0E04, 16'h0000,
-                         16'h0000, 16'h0000, 2, HALT_UNDEF);
+            // s54i: marker 110 is the T-variant space now (step 15) — the
+            //      same bytes are a valid ldrbt r0,[r1,#4]; r1=0 so the
+            //      load reads the ROM reset-vector byte 0x09 at address 4
+            //      and the image reaches the svc (UNDEF would mean the
+            //      fall-through regressed).
+            run_hw_image("s54i puw 110 ldrbt", 16'hF811, 16'h0E04, 16'hDF00,
+                         16'h0000, 16'h0000, 3, HALT_SVC);
 
             // ---- Phase 5 step 8: load/store indexing forms ----
             // The ir[7]==0 spaces of the 11111 group: the 32-bit
@@ -2714,6 +2728,104 @@ module tb_core;
                          16'hF3BF, 16'h8F40, 16'h0000, 4, HALT_UNDEF);
             run_hw_image("s72m pssbb in it",     16'h2000, 16'hBF08,
                          16'hF3BF, 16'h8F44, 16'h0000, 4, HALT_UNDEF);
+
+            // s73: step-15 T-variant (unprivileged) load/store family —
+            //      LDRBT/LDRHT/LDRT/LDRSBT/LDRSHT/STRT/STRBT/STRHT all
+            //      decode through the same step-8 slots as their
+            //      privileged base forms (MemU_unpriv is the privileged
+            //      path in this MPU-less model): unindexed add of imm8,
+            //      no writeback, no post-index.  Data lives at
+            //      0x20001000; the flags set by cmp r11,r11 (N=0 Z=1
+            //      C=1 V=0) must survive the whole cluster untouched.
+            clear_sram;
+            clear_rom_head;
+            u_rom.mem[0] = 32'h2000_1800;   // initial MSP (clear of data)
+            u_rom.mem[1] = 32'h0000_0009;   // reset vector -> 0x08 | 1
+            poke_hw(32'h08, 16'hF241); poke_hw(32'h0A, 16'h0000); // movw r0,#0x1000
+            poke_hw(32'h0C, 16'hF2C2); poke_hw(32'h0E, 16'h0000); // movt r0,#0x2000
+            poke_hw(32'h10, 16'hF248); poke_hw(32'h12, 16'h7765); // movw r7,#0x8765
+            poke_hw(32'h14, 16'hF2C1); poke_hw(32'h16, 16'h2734); // movt r7,#0x1234
+            poke_hw(32'h18, 16'hF8C0); poke_hw(32'h1A, 16'h7000); // str.w r7,[r0]
+            poke_hw(32'h1C, 16'hF64A); poke_hw(32'h1E, 16'h39CD); // movw r9,#0xABCD
+            poke_hw(32'h20, 16'hF2C0); poke_hw(32'h22, 16'h0900); // movt r9,#0
+            poke_hw(32'h24, 16'hF8C0); poke_hw(32'h26, 16'h9008); // str.w r9,[r0,#8]
+            poke_hw(32'h28, 16'hF64B); poke_hw(32'h2A, 16'h68EF); // movw r8,#0xBEEF
+            poke_hw(32'h2C, 16'hF6CD); poke_hw(32'h2E, 16'h68AD); // movt r8,#0xDEAD
+            poke_hw(32'h30, 16'hF840); poke_hw(32'h32, 16'h8E04); // strt  r8,[r0,#4]
+            poke_hw(32'h34, 16'hF800); poke_hw(32'h36, 16'h8E0C); // strbt r8,[r0,#12]
+            poke_hw(32'h38, 16'hF820); poke_hw(32'h3A, 16'h8E0E); // strht r8,[r0,#14]
+            poke_hw(32'h3C, 16'hF05F); poke_hw(32'h3E, 16'h0B03); // movs  r11,#3
+            poke_hw(32'h40, 16'h45DB);             // cmp r11,r11 -> Z=1
+            poke_hw(32'h42, 16'hF810); poke_hw(32'h44, 16'h1E00); // ldrbt r1,[r0]
+            poke_hw(32'h46, 16'hF830); poke_hw(32'h48, 16'h2E00); // ldrht r2,[r0]
+            poke_hw(32'h4A, 16'hF850); poke_hw(32'h4C, 16'h3E04); // ldrt  r3,[r0,#4]
+            poke_hw(32'h4E, 16'hF810); poke_hw(32'h50, 16'h4E01); // ldrbt r4,[r0,#1]
+            poke_hw(32'h52, 16'hF910); poke_hw(32'h54, 16'h5E01); // ldrsbt r5,[r0,#1]
+            poke_hw(32'h56, 16'hF930); poke_hw(32'h58, 16'h6E08); // ldrsht r6,[r0,#8]
+            poke_hw(32'h5A, 16'hF830); poke_hw(32'h5C, 16'hAE08); // ldrht r10,[r0,#8]
+            poke_hw(32'h5E, 16'hF810); poke_hw(32'h60, 16'hCE0C); // ldrbt r12,[r0,#12]
+            poke_hw(32'h62, 16'hDF00);             // svc 0
+            do_reset;
+            run_to_halt(500, ok);
+            check(ok, "s73: no halt within cycle cap");
+            if (ok) begin
+                check(halt_cause === HALT_SVC, "s73: halt cause != SVC");
+                chk_reg( 0, 32'h2000_1000, "s73");
+                chk_reg( 1, 32'h0000_0065, "s73");  // ldrbt zero-extend
+                chk_reg( 2, 32'h0000_8765, "s73");  // ldrht zero-extend
+                chk_reg( 3, 32'hDEAD_BEEF, "s73");  // ldrt word
+                chk_reg( 4, 32'h0000_0087, "s73");  // ldrbt offset 1
+                chk_reg( 5, 32'hFFFF_FF87, "s73");  // ldrsbt sign-extend
+                chk_reg( 6, 32'hFFFF_ABCD, "s73");  // ldrsht sign-extend
+                chk_reg( 7, 32'h1234_8765, "s73");
+                chk_reg( 8, 32'hDEAD_BEEF, "s73");
+                chk_reg( 9, 32'h0000_ABCD, "s73");
+                chk_reg(10, 32'h0000_ABCD, "s73");  // ldrht offset 8
+                chk_reg(11, 32'h0000_0003, "s73");
+                chk_reg(12, 32'h0000_00EF, "s73");  // ldrbt strbt round trip
+                check(u_core.n_flag === 1'b0, "s73 N unchanged");
+                check(u_core.z_flag === 1'b1, "s73 Z unchanged");
+                check(u_core.c_flag === 1'b1, "s73 C unchanged");
+                check(u_core.v_flag === 1'b0, "s73 V unchanged");
+                chk_word(1024, 32'h1234_8765, "s73");  // str.w [r0]
+                chk_word(1025, 32'hDEAD_BEEF, "s73");  // strt [r0,#4]
+                chk_word(1026, 32'h0000_ABCD, "s73");  // str.w [r0,#8]
+                chk_word(1027, 32'hBEEF_00EF, "s73");  // strbt+strht lanes
+            end
+
+            // s73b: step-15 UNDEF guards, hand-encoded.  t in {13,15} on
+            //      every T-variant (a load with t==15 is NOT the PLD
+            //      redirect — that needs marker 100 — and a store with
+            //      t in {13,15} is UNPREDICTABLE), stores with Rn==15
+            //      (UNDEFINED: no literal redirect exists for stores),
+            //      and the marker 000/010 regressions beside the new
+            //      marker-110 fall-through.
+            run_hw_image("s73a ldrbt t13",  16'hF811, 16'hDE00,
+                         16'h0000, 16'h0000, 16'h0000, 2, HALT_UNDEF);
+            run_hw_image("s73b ldrbt t15",  16'hF811, 16'hFE00,
+                         16'h0000, 16'h0000, 16'h0000, 2, HALT_UNDEF);
+            run_hw_image("s73c ldrt t13",   16'hF851, 16'hDE00,
+                         16'h0000, 16'h0000, 16'h0000, 2, HALT_UNDEF);
+            run_hw_image("s73d strt t13",   16'hF841, 16'hDE00,
+                         16'h0000, 16'h0000, 16'h0000, 2, HALT_UNDEF);
+            run_hw_image("s73e strt t15",   16'hF841, 16'hFE00,
+                         16'h0000, 16'h0000, 16'h0000, 2, HALT_UNDEF);
+            run_hw_image("s73f strt rn15",  16'hF84F, 16'h0E04,
+                         16'h0000, 16'h0000, 16'h0000, 2, HALT_UNDEF);
+            run_hw_image("s73g puw 000",    16'hF851, 16'h8802,
+                         16'h0000, 16'h0000, 16'h0000, 2, HALT_UNDEF);
+            run_hw_image("s73h puw 010",    16'hF851, 16'h8A02,
+                         16'h0000, 16'h0000, 16'h0000, 2, HALT_UNDEF);
+            run_hw_image("s73i ldrsbt t15", 16'hF911, 16'hFE00,
+                         16'h0000, 16'h0000, 16'h0000, 2, HALT_UNDEF);
+            run_hw_image("s73j ldrsht t13", 16'hF933, 16'hDE00,
+                         16'h0000, 16'h0000, 16'h0000, 2, HALT_UNDEF);
+            run_hw_image("s73k strbt t15",  16'hF801, 16'hFE00,
+                         16'h0000, 16'h0000, 16'h0000, 2, HALT_UNDEF);
+            run_hw_image("s73l strht t13",  16'hF821, 16'hDE00,
+                         16'h0000, 16'h0000, 16'h0000, 2, HALT_UNDEF);
+            run_hw_image("s73m strbt rn15", 16'hF80F, 16'h0E04,
+                         16'h0000, 16'h0000, 16'h0000, 2, HALT_UNDEF);
         end
     endtask
 

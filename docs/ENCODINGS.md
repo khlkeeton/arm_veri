@@ -785,7 +785,7 @@ The `{P,U,W}` marker nibble `hw2[11:8]` selects the addressing mode:
 | `1100` | unindexed | address = Rn - imm8, **no** writeback |
 | `1101` / `1111` | pre-indexed | Rn +/- imm8 first, transfer at the new value |
 | `1000` / `1010` | — | UNDEFINED (`P==0 && W==0`) |
-| `1110` | — | LDRBT redirect (unprivileged, out of scope) -> UNDEF |
+| `1110` | T-variant | unprivileged load/store family (step 15, see below) |
 
 The spec pseudocode (`if P==0 && W==0 then UNDEFINED`, `wback = (W=='1')`,
 `address = if P then offset_addr else R[n]`) matches the table exactly; gas
@@ -834,8 +834,10 @@ Verified bytes (gas 13.2):
 
 gas rejects `Rm in {13,15}`, `Rt in {13,15}` (load and store), `Rn==Rt`
 with writeback, PC with a register index or writeback, and `LDRH` in the
-G=001 size=010 space; the unallocated `{P,U,W}` markers `1000/1010/1110`
-are guarded in tb_core s54g/h/i. Note the post-indexed transfer uses the
+G=001 size=010 space; the unallocated `{P,U,W}` markers `1000/1010` are
+guarded in tb_core s54g/h (marker `1110` was a UNDEF stub here until step
+15 turned it into the T-variant space — s54i now proves it executes).
+Note the post-indexed transfer uses the
 OLD base while the writeback value is `base +/- imm8` (s57), and the
 pre-indexed transfer uses the NEW value (s58) — coverage32 [11d] pins the
 stack-discipline distinction (push = pre-indexed store, pop = post-indexed
@@ -1236,6 +1238,73 @@ branch, ending in BUSERR, not UNDEF); (2) MOVW/MOVT put Rd in
 `ir2[11:8]`, so `F647 72FF` is `movw r2` and `movw r3,#0x7FFF` +
 `movt r3,#0x7FFF` yields `0x7FFF7FFF`, not `0x7FFFFFFF`.
 
+### Unprivileged T-variant load/store family (phase 5 step 15)
+
+Eight instructions share the step-8 `ir[7]==0` slots with marker
+`hw2[11:8] = 1110` ({P,U,W} = 110): **LDRBT, LDRHT, LDRT, LDRSBT,
+LDRSHT, STRT, STRBT, STRHT**. The {G, size} slots map straight onto the
+step-8 opcode table — G=000: 000 STRBT, 001 LDRBT, 010 STRHT, 011
+LDRHT, 100 STRT, 101 LDRT; G=001: 001 LDRSBT, 011 LDRSHT — so the
+encoding is identical to the privileged T3 form except for the marker
+nibble. Each page's pseudocode is
+
+```
+if Rn == '1111' then SEE <base form> (literal);   @ loads only; stores: UNDEFINED
+t = UInt(Rt);  n = UInt(Rn);
+postindex = FALSE;  add = TRUE;  register_form = FALSE;
+imm32 = ZeroExtend(imm8, 32);
+if t IN {13,15} then UNPREDICTABLE;
+```
+
+i.e. an **unindexed add of imm8** (P=1, U=1, W=0): address = Rn + imm8,
+no writeback, no post-index — exactly the marker-100 datapath with U=1,
+so the RTL just lets the marker fall through with `d_ls_post`/`d_ls_wb`
+at their defaults and `d_imm = ZeroExtend(imm8)`. This core has no MPU
+(phase 7), so `MemU_unpriv` behaves identically to the privileged path
+and every variant decodes to the same CLS_LDR/CLS_STR slots as its base
+form; when the MPU lands, these eight encodings are the ones it must
+gate on unprivileged access (A7-184 / B3-637).
+
+Corners:
+
+| form | rule |
+|------|------|
+| load, `Rn==15` | literal redirect — the bytes ARE the base LDRB/LDRH/LDRSB/LDRSH (literal) `.W` encodings (gas rewrites `ldrbt r0,[pc,#4]` to `F89F 0004`); existing literal arms handle them |
+| store, `Rn==15` | UNDEFINED — no literal redirect exists for stores; falls to the default UNDEF |
+| `t in {13,15}`, any variant | UNPREDICTABLE -> UNDEF. A load with `t==15` is **not** the PLD redirect (that needs marker `100` on the privileged form); marker `110` UNDEFs |
+| markers `1000`/`1010` | unchanged UNDEFINED (`P==0 && W==0`) — s73g/h re-pin them beside the new fall-through |
+
+Verified bytes (gas 13.2, cortex-m3):
+
+| instruction | bytes | note |
+|-------------|-------|------|
+| `ldrbt r1, [r0]` | `f810 1e00` | G=000 size=001, imm8=0 |
+| `ldrht r2, [r0, #8]` | `f830 2e08` | size=011 |
+| `ldrt r3, [r0, #4]` | `f850 3e04` | size=101 |
+| `ldrsbt r5, [r0, #1]` | `f910 5e01` | G=001 size=001, sign-extend |
+| `ldrsht r6, [r0, #8]` | `f930 6e08` | G=001 size=011 |
+| `strt r8, [r0, #4]` | `f840 8e04` | store word |
+| `strbt r8, [r0, #12]` | `f800 8e0c` | store byte |
+| `strht r8, [r0, #14]` | `f820 8e0e` | store halfword |
+
+Ground truth: tb_core s73 functional — all eight variants between live
+flag checks (N=0/Z=1/C=1/V=0 from `cmp r11,r11` must survive the whole
+cluster), SRAM-based value/extension/lane checks including a
+strbt/strht round trip — s73a–m UNDEF guards (t corners on every
+variant, stores with Rn==15, marker 000/010 regressions) and s54i
+(marker 110 now executes instead of UNDEF); coverage32 block [18]
+proves the decode on the SoC 32-bit fetch path with SP-relative and
+flag-immunity checks.
+
+Test-authoring traps: (1) the mnemonic is **LDRSHT** — gas has no
+`ldsht` (it rejects every spelling but `ldrsht`/`ldrsht.w`, while
+objdump prints `ldrsht` for the raw `F93x` bytes); (2) gas rejects
+`Rt==15` and every indexed form (register offset, writeback,
+post-index) of all eight variants, so the t/Rn guards are
+hand-encoded only; (3) MOVW/MOVT lane seeding — `movw r9,#0xABCD` +
+`movt r9,#0` gives `0x0000ABCD`, so the halfword at `[r0,#8]` is
+`0xABCD`, not `0x0000`.
+
 ### Still UNDEF in the 32-bit space (later phase-5 steps)
 
 Plain binary immediate ops other than ADDW/SUBW/ADR, the bit-field
@@ -1256,8 +1325,12 @@ decoder's `default` arm UNDEFs all of these.
   post-/pre-indexed, the multiply/divide family MUL/MLA/MLS/UMULL/
   SMULL/SDIV/UDIV, the 32-bit LDM/STM family LDM/LDMIA/STM/STMIA/
   LDMDB/STMDB, the conditional branch B<c>.W T3, the bit-field
-  family SBFX/UBFX/BFI/BFC, the saturating ops SSAT/USAT, and the
+  family SBFX/UBFX/BFI/BFC, the saturating ops SSAT/USAT, the
   32-bit hints / miscellaneous control group (NOP.W/YIELD/WFE/WFI/
-  SEV/CSDB/DBG and CLREX/DSB/DMB/ISB/SSBB/PSSBB) and
-  what is still UNDEF.
-- Exception model (SVC/BKPT become real exceptions), NVIC, MPU.
+  SEV/CSDB/DBG and CLREX/DSB/DMB/ISB/SSBB/PSSBB), the unprivileged
+  T-variant family LDRBT/LDRHT/LDRT/LDRSBT/LDRSHT/STRT/STRBT/STRHT
+  and what is still UNDEF.
+- Exception model (SVC/BKPT become real exceptions), NVIC, MPU. The
+  MPU must gate the eight T-variant encodings on unprivileged access
+  (they are the only instruction-driven `MemU_unpriv` accesses; until
+  phase 7 they are identical to the privileged base forms).

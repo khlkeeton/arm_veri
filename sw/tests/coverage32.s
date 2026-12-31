@@ -79,6 +79,13 @@
 @                                     barrier ordering), the
 @                                     unallocated-hint NOP rule and
 @                                     the A5-143 don't-care corners.
+@   [18] T-variant (unprivileged) load/store family: LDRBT/LDRHT/LDRT/
+@                                     LDRSBT/LDRSHT/STRT/STRBT/STRHT
+@                                     (hw2 = Rt 1110 imm8: unindexed
+@                                     add of imm8, no writeback) on the
+@                                     SoC 32-bit fetch path, with value,
+@                                     lane-steering and flag-immunity
+@                                     checks.
 @
 @ Unconditional B/BL .W (T4) are decoded since step [A]; conditional
 @ B<cond>.W (T3) joined in step [14].  Blocks [1]-[13] predate T3 and
@@ -86,7 +93,7 @@
 @ branches: blocks [1]-[5] share .Lfailtr, block [6] uses local
 @ .L6a/.L6b/.L6c, block [9] uses .L9ta-.L9tf and block [10] uses
 @ .L10ta-.L10te. Each trampoline hops to fail with a plain 16-bit B
-@ (11-bit offset, +-2048).  Blocks [14]-[17] postdate T3 and branch to
+@ (11-bit offset, +-2048).  Blocks [14]-[18] postdate T3 and branch to
 @ fail with .w (T3) directly, so no trampolines.  The far entry jump
 @ (b.w .Lmain) is the only other pre-step-14 32-bit branch.
 @
@@ -1342,6 +1349,89 @@ reset:
     @ 17d: flags survived the entire group.
     cmp   r0, #4                 @ Z=1 -> NE false
     bne.w fail                   @ not taken (correct)
+    b     .L18
+.L18:
+    @ ---- [18] T-variant (unprivileged) load/store family (step 15) ----
+    @ hw1 = 11111 G 0 {op} Rn with hw2 = Rt 1110 imm8: LDRBT/LDRHT/LDRT/
+    @ LDRSBT/LDRSHT/STRT/STRBT/STRHT — unindexed add of imm8, no
+    @ writeback, no post-index.  No MPU in this model, so MemU_unpriv is
+    @ the privileged path.  tb_core s73/s73a-m cover the t/Rn guards.
+    @ This block proves the decode on the SoC 32-bit fetch path.  Fail
+    @ branches use .w (T3).
+    @ 18a: stores land at Rn+imm8 (word/byte/halfword lanes) and loads
+    @     return the seeded bytes with the right zero/sign extension,
+    @     including an SP-relative form (Rn==13 is permitted).
+    movw r0, #0x0800
+    movt r0, #0x2000             @ r0 = 0x20000800
+    movw r1, #0x8899
+    movt r1, #0x2211             @ r1 = 0x22118899 (bytes 99 88 11 22)
+    str.w r1, [r0, #0]           @ seed word@0
+    strt r1, [r0, #4]            @ word@4 <- 0x22118899
+    ldrbt r2, [r0, #0]           @ byte@0 = 0x99, zero-extended
+    movw r3, #0x99
+    cmp  r2, r3
+    bne.w fail
+    ldrht r2, [r0, #0]           @ halfword@0 = 0x8899
+    movw r3, #0x8899
+    cmp  r2, r3
+    bne.w fail
+    ldrt r2, [r0, #4]            @ word@4 = 0x22118899 (strt round trip)
+    cmp  r2, r1
+    bne.w fail
+    ldrbt r2, [r0, #1]           @ byte@1 = 0x88
+    movw r3, #0x88
+    cmp  r2, r3
+    bne.w fail
+    ldrsbt r2, [r0, #1]          @ 0x88 -> 0xFFFFFF88 (sign-extended)
+    movw r3, #0xFF88
+    movt r3, #0xFFFF
+    cmp  r2, r3
+    bne.w fail
+    ldrsht r2, [r0, #0]          @ 0x8899 -> 0xFFFF8899 (sign-extended)
+    movw r3, #0x8899
+    movt r3, #0xFFFF
+    cmp  r2, r3
+    bne.w fail
+    @ strbt/strht land at Rn+imm8 with the right lane steering
+    movw r1, #0x66
+    strbt r1, [r0, #8]           @ byte@8 <- 0x66
+    ldrb.w r2, [r0, #8]
+    movw r3, #0x66
+    cmp  r2, r3
+    bne.w fail
+    movw r1, #0x7744
+    strht r1, [r0, #10]          @ halfword@10 <- 0x7744
+    ldrh.w r2, [r0, #10]
+    movw r3, #0x7744
+    cmp  r2, r3
+    bne.w fail
+    @ SP-relative form: drop sp so [sp,#imm8] stays inside SRAM
+    subw sp, sp, #0x800          @ sp = 0x2000F800
+    str.w r1, [sp, #0]           @ seed word@sp
+    ldrbt r2, [sp, #0]           @ byte@sp = 0x44 (low byte of 0x7744)
+    movw r3, #0x44
+    cmp  r2, r3
+    bne.w fail
+    addw sp, sp, #0x800          @ restore sp
+.L18b:
+    @ 18b: flag immunity — the whole family runs between two live-flag
+    @ checks: cmp 4,4 sets Z=1 (NE false) and bne.w must stay not-taken
+    @ across all eight encodings.
+    movw r0, #0x0800
+    movt r0, #0x2000
+    movs r4, #4
+    cmp  r4, r4                  @ Z=1 -> NE false
+    strt r5, [r0, #4]
+    strbt r5, [r0, #5]
+    strht r5, [r0, #6]
+    ldrbt r5, [r0, #0]
+    ldrht r5, [r0, #0]
+    ldrt r5, [r0, #0]
+    ldrsbt r5, [r0, #0]
+    ldrsht r5, [r0, #0]
+    bne.w fail                   @ NE still false -> not taken (correct)
+    cmp  r4, #4                  @ Z=1 -> NE false
+    bne.w fail                   @ not taken (correct)
     b     .L8d
 .L8d:
     @ 8d: LoadWritePC via ldr.w pc (Rt==15): the loaded word carries the
@@ -1378,10 +1468,11 @@ pass:
     .long 0x5A
 .Lw5pc:
     .long .Lw5tgt + 1     @ Thumb bit set, per interworking rules
-    .space 1248           @ keeps .Lw5far beyond the 1020-byte imm8*4
+    .space 1008           @ keeps .Lw5far beyond the 1020-byte imm8*4
                           @ range but inside the imm12 4095 limit
-                          @ (trimmed from 1500 when step [15] added code;
-                          @ kept a multiple of 4 so .Lw5far stays aligned)
+                          @ (trimmed from 1500 -> 1248 -> 1008 as blocks
+                          @ [15] and [18] added code; kept a multiple of
+                          @ 4 so .Lw5far stays aligned)
 .Lw5far:
     .long 0x3C
     .align 2

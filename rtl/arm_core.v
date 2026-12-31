@@ -1465,8 +1465,10 @@ module arm_core (
         //     ZeroExtend(imm8), address = P ? offset_addr : Rn, and Rn <=
         //     offset_addr when W).  Markers {P,U,W} = 001/011 post-indexed,
         //     100 unindexed subtract, 101/111 pre-indexed; 000/010 are
-        //     UNDEFINED (P==0 && W==0) and 110 redirects to LDRBT (out of
-        //     scope) -> UNDEF.  See docs/ENCODINGS.md.
+        //     UNDEFINED (P==0 && W==0); 110 is the step-15 T-variant
+        //     (unprivileged) space — LDRBT/LDRHT/LDRT/LDRSBT/LDRSHT/
+        //     STRT/STRBT/STRHT — which behaves as an unindexed add of
+        //     imm8 with no writeback.  See docs/ENCODINGS.md.
         //   * multiply/divide family (step 9) — ir[15:11]==11111 with
         //     ir[10:8]==011 and op=ir[7:4] in {0000 (MLA/MLS/MUL slot,
         //     Ra==1111 redirects to MUL T2), 1000 SMULL, 1001 SDIV,
@@ -2247,8 +2249,11 @@ module arm_core (
             //               wback = W (Rn <= offset_addr after the transfer)
             // Markers {P,U,W}: 001/011 post-indexed, 100 unindexed
             // subtract, 101/111 pre-indexed; 000/010 are UNDEFINED
-            // (P==0 && W==0) and 110 redirects to LDRBT (unprivileged,
-            // out of scope) -> UNDEF.  gas never emits those markers.
+            // (P==0 && W==0).  Marker 110 is the step-15 T-variant
+            // space (LDRBT/LDRHT/LDRT/LDRSBT/LDRSHT/STRT/STRBT/STRHT):
+            // unprivileged unindexed add of imm8 with no writeback and
+            // no post-index, so it falls through with post/wb left at
+            // their defaults.
             end else if (ir[15:11] == 5'b11111 && ir[3:0] != 4'b1111 &&
                          ir[7] == 1'b0 &&
                          ((ir[10:8] == 3'b000 &&
@@ -2304,7 +2309,11 @@ module arm_core (
                     3'b111: begin                     // pre-indexed, add
                         d_ls_wb = 1'b1;
                     end
-                    default: cls = CLS_UNDEF;         // 000/010/110
+                    3'b000, 3'b010: cls = CLS_UNDEF;  // P==0 && W==0
+                    // 3'b110 falls through: T-variant (unprivileged)
+                    // unindexed form — post/wb stay 0 and the d_imm
+                    // assignment below takes the ZeroExtend(imm8) add
+                    // path because ir2[9] (U) is 1 for this marker.
                     endcase
                     d_imm = ir2[9] ? {24'd0, ir2[7:0]}
                                    : (32'd0 - {24'd0, ir2[7:0]});
