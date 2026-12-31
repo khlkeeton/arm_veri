@@ -18,7 +18,9 @@ Key architectural facts extracted from the spec and used by this design are summ
 [`docs/SPEC_NOTES.md`](docs/SPEC_NOTES.md). The 16-bit Thumb instruction encodings
 cross-checked against both the spec and the GNU assembler are tabulated in
 [`docs/ENCODINGS.md`](docs/ENCODINGS.md) (reproduce the byte dump with
-`scripts/enc_probe.sh`).
+`scripts/enc_probe.sh`). System-level implementation decisions (SCS register map,
+CPUID value, unimplemented-offset policy, phase roadmap) are recorded in
+[`docs/SYSTEM.md`](docs/SYSTEM.md).
 
 ## Target architecture (implemented SoC)
 
@@ -35,13 +37,15 @@ cross-checked against both the spec and the GNU assembler are tabulated in
                                              * SCS/NVIC/SysTick: phase 6
 ```
 
-Implemented memory system (phase 2):
+Implemented memory system (phase 2; SCS added in phase 6):
 
 * `arm_rom` — 256K flash model at `0x00000000`, `$readmemh`-initialized,
   single-cycle synchronous reads, writes rejected with an error response.
 * `arm_sram` — 64K SRAM at `0x20000000` with AHB-style byte strobes.
 * `arm_uart` — debug UART at `0x40000000` (write emits a character observed
   by the testbench; used by software tests for traceable output).
+* `arm_scs` — System Control Space at `0xE000E000` (§B3.2); step 18 (phase
+  6a) implements the CPUID register — see [`docs/SYSTEM.md`](docs/SYSTEM.md).
 * `arm_bus` — region decoder per §B3.1 with a built-in error responder for
   unmapped accesses (which the core later escalates to a BusFault, §B1.5.10).
 
@@ -130,8 +134,8 @@ log artifacts are uploaded when a test fails.
 | 2 | SoC bus, ROM/SRAM/UART memory system | B3.1 | ✅ done |
 | 3 | CPU core: fetch/decode/execute, 16-bit Thumb subset | A4, A5.2 | ✅ done |
 | 4 | Full 16-bit Thumb instruction set | A5.2, A7 | ✅ done |
-| 5 | 32-bit Thumb-2 instruction set | A5.3, A7 | 🚧 in progress |
-| 6 | System level: SCS registers, SysTick, NVIC | B3.2–B3.4 | planned |
+| 5 | 32-bit Thumb-2 instruction set | A5.3, A7 | ✅ done |
+| 6 | System level: SCS registers, SysTick, NVIC | B3.2–B3.4 | 🚧 in progress |
 | 7 | Exception model: vectors, stacking, priorities, faults | B1.5, B3 | planned |
 | 8 | System instructions (MRS/MSR, hints, SVC/BKPT), CPUID | B4, B5 | planned |
 | 9 | Integration: full demo program, waveforms, docs | — | planned |

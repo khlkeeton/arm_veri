@@ -1,5 +1,6 @@
 // =============================================================================
-// tb_bus.v — self-checking testbench for arm_bus + arm_rom + arm_sram + arm_uart
+// tb_bus.v — self-checking testbench for
+//           arm_bus + arm_rom + arm_sram + arm_uart + arm_scs
 //
 // Acts as the bus master: drives requests on negedge, samples responses on
 // the following negedge (slaves register on the posedge in between, so a
@@ -11,8 +12,10 @@
 //   3. SRAM word/halfword/byte writes with strobes, read-back.
 //   4. SRAM boundary and out-of-range behaviour.
 //   5. UART character emission via tx_valid/tx_data and register reads.
-//   6. Unmapped regions (incl. the not-yet-implemented SCS window) error.
-//   7. rvalid is asserted for exactly one cycle per request.
+//   6. Unmapped regions error (RAM/device/system outside the SCS window).
+//   7. SCS window (phase 6a): CPUID read + RO write; every unimplemented
+//      offset (and every system address outside the 4K window) errors.
+//   8. rvalid is asserted for exactly one cycle per request.
 // =============================================================================
 `timescale 1ns / 1ps
 `default_nettype none
@@ -33,14 +36,14 @@ module tb_bus;
     wire        m_error;
 
     // ---- slave signals ----
-    wire        rom_req, sram_req, uart_req;
-    wire [31:0] rom_addr, sram_addr, uart_addr;
-    wire        rom_we, sram_we, uart_we;
-    wire [31:0] rom_wdata, sram_wdata, uart_wdata;
-    wire [3:0]  rom_strb, sram_strb, uart_strb;
-    wire [31:0] rom_rdata, sram_rdata, uart_rdata;
-    wire        rom_rvalid, sram_rvalid, uart_rvalid;
-    wire        rom_error, sram_error, uart_error;
+    wire        rom_req, sram_req, uart_req, scs_req;
+    wire [31:0] rom_addr, sram_addr, uart_addr, scs_addr;
+    wire        rom_we, sram_we, uart_we, scs_we;
+    wire [31:0] rom_wdata, sram_wdata, uart_wdata, scs_wdata;
+    wire [3:0]  rom_strb, sram_strb, uart_strb, scs_strb;
+    wire [31:0] rom_rdata, sram_rdata, uart_rdata, scs_rdata;
+    wire        rom_rvalid, sram_rvalid, uart_rvalid, scs_rvalid;
+    wire        rom_error, sram_error, uart_error, scs_error;
     wire        uart_tx_valid;
     wire [7:0]  uart_tx_data;
 
@@ -77,7 +80,15 @@ module tb_bus;
         .uart_strb  (uart_strb),
         .uart_rdata (uart_rdata),
         .uart_rvalid (uart_rvalid),
-        .uart_error (uart_error)
+        .uart_error (uart_error),
+        .scs_req   (scs_req),
+        .scs_addr  (scs_addr),
+        .scs_we    (scs_we),
+        .scs_wdata (scs_wdata),
+        .scs_strb  (scs_strb),
+        .scs_rdata (scs_rdata),
+        .scs_rvalid (scs_rvalid),
+        .scs_error (scs_error)
     );
 
     arm_rom #(
@@ -121,6 +132,18 @@ module tb_bus;
         .error    (uart_error),
         .tx_valid (uart_tx_valid),
         .tx_data  (uart_tx_data)
+    );
+
+    arm_scs u_scs (
+        .clk    (clk),
+        .req    (scs_req),
+        .addr   (scs_addr),
+        .we     (scs_we),
+        .wdata  (scs_wdata),
+        .strb   (scs_strb),
+        .rdata  (scs_rdata),
+        .rvalid (scs_rvalid),
+        .error  (scs_error)
     );
 
     // ---- bookkeeping ----
@@ -282,12 +305,35 @@ module tb_bus;
         check_read(32'h40000100, 32'h00000000, 1'b1, "peripheral unmapped");
         check_read(32'h40000008, 32'h00000000, 1'b1, "uart device oob");
 
-        // --- 7. unmapped system / device regions (SCS arrives in a later phase) ---
+        // --- 7. unmapped regions (the SCS window is implemented — see 8) ---
         check_read(32'h60000000, 32'h00000000, 1'b1, "RAM region unmapped");
         check_read(32'hC0000000, 32'h00000000, 1'b1, "device region unmapped");
-        check_read(32'hE000E000, 32'h00000000, 1'b1, "SCS window (not yet implemented)");
 
-        // --- 8. rvalid single-cycle timing ---
+        // --- 8. SCS window (0xE000E000-0xE000EFFF, phase 6a) ---
+        // CPUID (0xE000ED00): implementation ID, read-only.
+        check_read(32'hE000ED00, 32'h410F1232, 1'b0, "scs cpuid read");
+        check_write(32'hE000ED00, 32'hDEADBEEF, 4'hF, 1'b0,
+                    "scs cpuid write (RO, ignored)");
+        check_read(32'hE000ED00, 32'h410F1232, 1'b0,
+                   "scs cpuid unchanged after write");
+        // Unimplemented SCS offsets error: reserved-register accesses are
+        // UNPREDICTABLE per spec; a bus error is this SoC's deterministic
+        // choice until the phase that implements the register.
+        check_read(32'hE000E000, 32'h00000000, 1'b1, "scs ICSR offset (phase 7)");
+        check_read(32'hE000E010, 32'h00000000, 1'b1, "scs SysTick offset (phase 6b)");
+        check_read(32'hE000E100, 32'h00000000, 1'b1, "scs NVIC offset");
+        check_read(32'hE000ED04, 32'h00000000, 1'b1, "scs reserved offset");
+        check_read(32'hE000EF00, 32'h00000000, 1'b1, "scs STIR offset");
+        check_read(32'hE000EFFF, 32'h00000000, 1'b1, "scs window top");
+        check_write(32'hE000E010, 32'h12345678, 4'hF, 1'b1,
+                    "scs unimplemented write errors");
+        // System addresses outside the 4K SCS window still error.
+        check_read(32'hE0000000, 32'h00000000, 1'b1, "system region base");
+        check_read(32'hE000DFFF, 32'h00000000, 1'b1, "just below SCS window");
+        check_read(32'hE000F000, 32'h00000000, 1'b1, "just above SCS window");
+        check_read(32'hF0000000, 32'h00000000, 1'b1, "system region top");
+
+        // --- 9. rvalid single-cycle timing ---
         @(negedge clk);
         m_req = 1'b1; m_addr = 32'h20000000; m_we = 1'b0; m_strb = 4'b0000;
         @(negedge clk);

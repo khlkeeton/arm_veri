@@ -102,6 +102,10 @@
 //                ignored, a passed condition halts HALT_UDF, and inside an
 //                IT block the uniform gating fires a true slot / skips a
 //                false one (plus the s72e guard re-pointed at HALT_UDF).
+//   Scenario 77: Phase 6a — SCS CPUID access through the bus: CPUID
+//                (0xE000ED00) reads as the implementation ID 0x410F1232,
+//                RO writes are accepted but ignored, and a load from an
+//                unimplemented SCS offset halts BUSERR.
 //
 // The m_req bus-master protocol (single-cycle request pulses, no rvalid
 // without a request) is monitored continuously.
@@ -150,14 +154,14 @@ module tb_core;
     );
 
     // ---- bus <-> devices ----
-    wire        rom_req,  sram_req,  uart_req;
-    wire [31:0] rom_addr, sram_addr, uart_addr;
-    wire        rom_we,   sram_we,   uart_we;
-    wire [31:0] rom_wdata, sram_wdata, uart_wdata;
-    wire [3:0]  rom_strb, sram_strb, uart_strb;
-    wire [31:0] rom_rdata, sram_rdata, uart_rdata;
-    wire        rom_rvalid, sram_rvalid, uart_rvalid;
-    wire        rom_error,  sram_error,  uart_error;
+    wire        rom_req,  sram_req,  uart_req,  scs_req;
+    wire [31:0] rom_addr, sram_addr, uart_addr, scs_addr;
+    wire        rom_we,   sram_we,   uart_we,   scs_we;
+    wire [31:0] rom_wdata, sram_wdata, uart_wdata, scs_wdata;
+    wire [3:0]  rom_strb, sram_strb, uart_strb, scs_strb;
+    wire [31:0] rom_rdata, sram_rdata, uart_rdata, scs_rdata;
+    wire        rom_rvalid, sram_rvalid, uart_rvalid, scs_rvalid;
+    wire        rom_error,  sram_error,  uart_error,  scs_error;
     wire        uart_tx_valid;
     wire [7:0]  uart_tx_data;
 
@@ -194,7 +198,15 @@ module tb_core;
         .uart_strb   (uart_strb),
         .uart_rdata  (uart_rdata),
         .uart_rvalid (uart_rvalid),
-        .uart_error  (uart_error)
+        .uart_error  (uart_error),
+        .scs_req     (scs_req),
+        .scs_addr    (scs_addr),
+        .scs_we      (scs_we),
+        .scs_wdata   (scs_wdata),
+        .scs_strb    (scs_strb),
+        .scs_rdata   (scs_rdata),
+        .scs_rvalid  (scs_rvalid),
+        .scs_error   (scs_error)
     );
 
     // ROM: 4K code window; the unit-test image is preloaded from hex.
@@ -223,6 +235,12 @@ module tb_core;
         .wdata (uart_wdata), .strb (uart_strb),
         .rdata (uart_rdata), .rvalid (uart_rvalid), .error (uart_error),
         .tx_valid (uart_tx_valid), .tx_data (uart_tx_data)
+    );
+
+    arm_scs u_scs (
+        .clk (clk), .req (scs_req), .addr (scs_addr), .we (scs_we),
+        .wdata (scs_wdata), .strb (scs_strb),
+        .rdata (scs_rdata), .rvalid (scs_rvalid), .error (scs_error)
     );
 
     wire _unused = &{1'b0, uart_tx_valid, uart_tx_data, dbg_state,
@@ -3095,6 +3113,48 @@ module tb_core;
                          16'hA000, 16'h0000, 16'h0000, 3, HALT_UDF);
             run_hw_image("s76d udf.w false slot",16'hBF08, 16'hF7F0,
                          16'hA000, 16'hDF00, 16'h0000, 4, HALT_SVC);
+
+            // s77: phase 6a — SCS CPUID access through the bus.  s77a
+            //      reads CPUID (0xE000ED00) into r1, scribbles 0xDEADBEEF
+            //      into it (RO: the store is accepted with no bus error
+            //      and ignored), reloads into r4 and SVC-halts — so the
+            //      halt cause alone proves the store path was clean.
+            //      s77b loads from an unimplemented SCS offset (SysTick
+            //      CSR, phase 6b) and must halt BUSERR.  Encodings from
+            //      gas (cortex-m3); vectors via mem[0]/mem[1] as s75b.
+            clear_rom_head;
+            u_rom.mem[0] = 32'h2000_1000;   // initial MSP
+            u_rom.mem[1] = 32'h0000_0009;   // reset vector -> 0x08 | 1
+            poke_hw(32'h08, 16'hF64E); poke_hw(32'h0A, 16'h5000); // movw r0,#0xED00
+            poke_hw(32'h0C, 16'hF2CE); poke_hw(32'h0E, 16'h0000); // movt r0,#0xE000
+            poke_hw(32'h10, 16'h6801);             // ldr r1,[r0] -> CPUID
+            poke_hw(32'h12, 16'hF64B); poke_hw(32'h14, 16'h63EF); // movw r3,#0xBEEF
+            poke_hw(32'h16, 16'hF6CD); poke_hw(32'h18, 16'h63AD); // movt r3,#0xDEAD
+            poke_hw(32'h1A, 16'h6003);             // str r3,[r0] (RO: ignored)
+            poke_hw(32'h1C, 16'h6804);             // ldr r4,[r0] -> unchanged
+            poke_hw(32'h1E, 16'hDF00);             // svc 0
+            do_reset;
+            run_to_halt(300, ok);
+            check(ok, "s77a: no halt within cycle cap");
+            if (ok) begin
+                check(halt_cause === HALT_SVC, "s77a: halt cause != SVC");
+                chk_reg( 1, 32'h410F_1232, "s77a");  // CPUID
+                chk_reg( 3, 32'hDEAD_BEEF, "s77a");  // register write ran
+                chk_reg( 4, 32'h410F_1232, "s77a");  // RO write ignored
+            end
+
+            clear_rom_head;
+            u_rom.mem[0] = 32'h2000_1000;   // initial MSP
+            u_rom.mem[1] = 32'h0000_0009;   // reset vector -> 0x08 | 1
+            poke_hw(32'h08, 16'hF24E); poke_hw(32'h0A, 16'h0510); // movw r5,#0xE010
+            poke_hw(32'h0C, 16'hF2CE); poke_hw(32'h0E, 16'h0500); // movt r5,#0xE000
+            poke_hw(32'h10, 16'h682E);             // ldr r6,[r5] -> error
+            poke_hw(32'h12, 16'hDF00);             // svc 0 (unreachable)
+            do_reset;
+            run_to_halt(300, ok);
+            check(ok, "s77b: no halt within cycle cap");
+            if (ok)
+                check(halt_cause === HALT_BUSERR, "s77b: halt cause != BUSERR");
         end
     endtask
 

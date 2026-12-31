@@ -9,8 +9,11 @@
 //   0x00000000-0x1FFFFFFF  Code        -> arm_rom   (flash/ROM)
 //   0x20000000-0x3FFFFFFF  SRAM        -> arm_sram
 //   0x40000000-0x5FFFFFFF  Peripheral  -> arm_uart at 0x40000000-0x40000007
-//   0xE0000000-0xFFFFFFFF  System      -> (SCS/NVIC added in a later phase;
-//                                         currently returns an error)
+//   0xE0000000-0xFFFFFFFF  System      -> arm_scs at 0xE000E000-0xE000EFFF
+//                                         (SCS; phase 6a implements CPUID —
+//                                         other SCS offsets error inside the
+//                                         slave, and the rest of the system
+//                                         region stays unmapped)
 //
 // Anything else (including implemented regions beyond their device size,
 // which the devices themselves reject) produces an error response, which the
@@ -67,7 +70,17 @@ module arm_bus (
     output wire [3:0]  uart_strb,
     input  wire [31:0] uart_rdata,
     input  wire        uart_rvalid,
-    input  wire        uart_error
+    input  wire        uart_error,
+
+    // ---- SCS (System region, 0xE000E000-0xE000EFFF) ----
+    output wire        scs_req,
+    output wire [31:0] scs_addr,
+    output wire        scs_we,
+    output wire [31:0] scs_wdata,
+    output wire [3:0]  scs_strb,
+    input  wire [31:0] scs_rdata,
+    input  wire        scs_rvalid,
+    input  wire        scs_error
 );
 
     // ---- region decode (§B3.1) ----
@@ -75,6 +88,7 @@ module arm_bus (
     wire sel_sram = (m_addr[31:29] == 3'b001);                  // 0x2xxxxxxx-0x3FFFFFFF
     wire sel_uart = (m_addr[31:29] == 3'b010)                   // 0x4xxxxxxx-0x5FFFFFFF
                     && (m_addr[31:3] == 30'h08000000);          //   0x40000000-0x40000007
+    wire sel_scs  = (m_addr[31:12] == 20'hE000E);               // 0xE000E000-0xE000EFFF
 
     // ---- slave request fan-out (shared address/data, per-region req) ----
     assign rom_req   = m_req & sel_rom;
@@ -95,8 +109,14 @@ module arm_bus (
     assign uart_wdata = m_wdata;
     assign uart_strb  = m_strb;
 
+    assign scs_req   = m_req & sel_scs;
+    assign scs_addr  = m_addr;
+    assign scs_we    = m_we;
+    assign scs_wdata = m_wdata;
+    assign scs_strb  = m_strb;
+
     // ---- built-in error responder for unmapped accesses ----
-    wire unmapped = m_req && !(sel_rom || sel_sram || sel_uart);
+    wire unmapped = m_req && !(sel_rom || sel_sram || sel_uart || sel_scs);
     reg  err_rvalid;
 
     always @(posedge clk) begin
@@ -104,16 +124,19 @@ module arm_bus (
     end
 
     // ---- response combine (decode is exclusive; at most one source) ----
-    assign m_rvalid = rom_rvalid | sram_rvalid | uart_rvalid | err_rvalid;
+    assign m_rvalid = rom_rvalid | sram_rvalid | uart_rvalid | scs_rvalid |
+                      err_rvalid;
 
     assign m_rdata = rom_rvalid  ? rom_rdata  :
                      sram_rvalid ? sram_rdata :
                      uart_rvalid ? uart_rdata :
+                     scs_rvalid  ? scs_rdata  :
                                    32'd0;
 
     assign m_error = (rom_rvalid  & rom_error)  |
                      (sram_rvalid & sram_error) |
                      (uart_rvalid & uart_error) |
+                     (scs_rvalid  & scs_error)  |
                      err_rvalid;
 
 endmodule

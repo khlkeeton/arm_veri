@@ -166,9 +166,10 @@ Number of IRQs implemented by this SoC: 32 (ICTR.INTLINE = 0, IMPDEF).
 
 ## 9. CPUID scheme (§B4)
 
-* CPUID (§B3.2.3): PARTNO bits[15:4], IMPLEMENTER bits[31:24]. Armv7-M
-  implements the ARMv7-M base processor; this SoC uses a project-specific
-  part number and implementer field, documented in `rtl/` and tested.
+* CPUID (§B3.2.3): PARTNO bits[15:4], IMPLEMENTER bits[31:24]. Implemented
+  (step 18): `CPUID = 0x410F1232` — IMPLEMENTER `0x41` (Arm, per spec),
+  VARIANT `0`, ARCHITECTURE `0xF` (fixed), PARTNO `0x123` (project-specific),
+  REVISION `2`; see `rtl/arm_scs.v` and `docs/SYSTEM.md`.
 * ID registers at `0xE000ED40`–`0xE000ED7C` (MMFR0–4? / ISAR0–9 etc.):
   to be implemented in the CPUID phase with values matching the features
   actually implemented (ISA: Thumb + Thumb-2; no FP; etc.).

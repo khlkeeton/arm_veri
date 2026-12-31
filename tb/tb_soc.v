@@ -2,8 +2,8 @@
 // tb_soc.v — SoC-level testbench for the Phase-3 software tests
 //
 // Runs a bare-metal program image on the full SoC: arm_core + arm_bus +
-// arm_rom (256K code window) + arm_sram (64K) + arm_uart. The image is
-// built by scripts/build_sw.sh from sw/tests/<name>.s into
+// arm_rom (256K code window) + arm_sram (64K) + arm_uart + arm_scs. The
+// image is built by scripts/build_sw.sh from sw/tests/<name>.s into
 // build/sw/<name>.hex and passed on the vvp command line:
 //
 //   vvp tb_soc.vvp +hexfile=build/sw/<name>.hex +testname=<name>
@@ -65,14 +65,14 @@ module tb_soc;
     );
 
     // ---- bus <-> devices ----
-    wire        rom_req,  sram_req,  uart_req;
-    wire [31:0] rom_addr, sram_addr, uart_addr;
-    wire        rom_we,   sram_we,   uart_we;
-    wire [31:0] rom_wdata, sram_wdata, uart_wdata;
-    wire [3:0]  rom_strb, sram_strb, uart_strb;
-    wire [31:0] rom_rdata, sram_rdata, uart_rdata;
-    wire        rom_rvalid, sram_rvalid, uart_rvalid;
-    wire        rom_error,  sram_error,  uart_error;
+    wire        rom_req,  sram_req,  uart_req,  scs_req;
+    wire [31:0] rom_addr, sram_addr, uart_addr, scs_addr;
+    wire        rom_we,   sram_we,   uart_we,   scs_we;
+    wire [31:0] rom_wdata, sram_wdata, uart_wdata, scs_wdata;
+    wire [3:0]  rom_strb, sram_strb, uart_strb, scs_strb;
+    wire [31:0] rom_rdata, sram_rdata, uart_rdata, scs_rdata;
+    wire        rom_rvalid, sram_rvalid, uart_rvalid, scs_rvalid;
+    wire        rom_error,  sram_error,  uart_error,  scs_error;
     wire        uart_tx_valid;
     wire [7:0]  uart_tx_data;
 
@@ -109,7 +109,15 @@ module tb_soc;
         .uart_strb   (uart_strb),
         .uart_rdata  (uart_rdata),
         .uart_rvalid (uart_rvalid),
-        .uart_error  (uart_error)
+        .uart_error  (uart_error),
+        .scs_req     (scs_req),
+        .scs_addr    (scs_addr),
+        .scs_we      (scs_we),
+        .scs_wdata   (scs_wdata),
+        .scs_strb    (scs_strb),
+        .scs_rdata   (scs_rdata),
+        .scs_rvalid  (scs_rvalid),
+        .scs_error   (scs_error)
     );
 
     // Full-size memories matching scripts/test.ld (256K flash, 64K SRAM).
@@ -136,6 +144,12 @@ module tb_soc;
         .wdata (uart_wdata), .strb (uart_strb),
         .rdata (uart_rdata), .rvalid (uart_rvalid), .error (uart_error),
         .tx_valid (uart_tx_valid), .tx_data (uart_tx_data)
+    );
+
+    arm_scs u_scs (
+        .clk (clk), .req (scs_req), .addr (scs_addr), .we (scs_we),
+        .wdata (scs_wdata), .strb (scs_strb),
+        .rdata (scs_rdata), .rvalid (scs_rvalid), .error (scs_error)
     );
 
     localparam integer ROM_WORDS  = 65536;   // 256K / 4
