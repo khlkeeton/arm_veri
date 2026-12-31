@@ -87,6 +87,15 @@
 //                model) plus the UNDEF guards (t in {13,15} on every
 //                variant, stores with Rn==15, and the marker 000/010
 //                regressions beside the new marker-110 fall-through).
+//   Scenarios 74..75: Phase 5 step 16 — exclusive memory family
+//                (LDREX/STREX/CLREX word forms, LDREXB/STREXB,
+//                LDREXH/STREXH over the one-tag word-granular local
+//                monitor: success/stale/mismatch status values, CLREX
+//                clearing, tag survival across normal stores) plus the
+//                18 hand-encoded UNDEF guards (t/d/n corners, reserved
+//                hw2 nibbles and size fields) and the uniform IT-slot
+//                gating across the load/store/block/halt classes
+//                (skipped slots leave no trace; true-slot SVC fires).
 //
 // The m_req bus-master protocol (single-cycle request pulses, no rvalid
 // without a request) is monitored continuously.
@@ -2826,6 +2835,237 @@ module tb_core;
                          16'h0000, 16'h0000, 16'h0000, 2, HALT_UNDEF);
             run_hw_image("s73m strbt rn15", 16'hF80F, 16'h0E04,
                          16'h0000, 16'h0000, 16'h0000, 2, HALT_UNDEF);
+
+            // s74: step-16 word-granular exclusive family — the full local
+            //      monitor lifecycle (A3.4 / A3.4.1).  LDREX tags the word
+            //      block and sets Exclusive Access; a matching STREX stores
+            //      and returns 0; a stale STREX (monitor back Open) returns 1
+            //      without touching memory; an address mismatch returns 1
+            //      without storing; CLREX clears the tag; and a normal store
+            //      in between does NOT clear it (IMPLEMENTATION DEFINED
+            //      choice: the one-tag word block survives).  The flags set
+            //      by cmp survive the whole cluster untouched.
+            clear_sram;
+            clear_rom_head;
+            u_rom.mem[0] = 32'h2000_1800;   // initial MSP (clear of data)
+            u_rom.mem[1] = 32'h0000_0009;   // reset vector -> 0x08 | 1
+            poke_hw(32'h08, 16'hF241); poke_hw(32'h0A, 16'h0000); // movw r0,#0x1000
+            poke_hw(32'h0C, 16'hF2C2); poke_hw(32'h0E, 16'h0000); // movt r0,#0x2000
+            poke_hw(32'h10, 16'hF248); poke_hw(32'h12, 16'h7165); // movw r1,#0x8765
+            poke_hw(32'h14, 16'hF2C2); poke_hw(32'h16, 16'h1134); // movt r1,#0x2134
+            poke_hw(32'h18, 16'hF64B); poke_hw(32'h1A, 16'h66EF); // movw r6,#0xBEEF
+            poke_hw(32'h1C, 16'hF6CD); poke_hw(32'h1E, 16'h66AD); // movt r6,#0xDEAD
+            poke_hw(32'h20, 16'hF64C); poke_hw(32'h22, 16'h5BAB); // movw r11,#0xCDAB
+            poke_hw(32'h24, 16'hF05F); poke_hw(32'h26, 16'h0C05); // movs.w r12,#5
+            poke_hw(32'h28, 16'hF1BC); poke_hw(32'h2A, 16'h0F05); // cmp.w r12,#5
+            poke_hw(32'h2C, 16'h6001);             // str  r1,[r0]
+            poke_hw(32'h2E, 16'h6046);             // str  r6,[r0,#4]
+            poke_hw(32'h30, 16'hE850); poke_hw(32'h32, 16'h2F00); // ldrex r2,[r0]
+            poke_hw(32'h34, 16'hE840); poke_hw(32'h36, 16'h2300); // strex r3,r2,[r0] hit
+            poke_hw(32'h38, 16'hE840); poke_hw(32'h3A, 16'h2400); // strex r4,r2,[r0] Open
+            poke_hw(32'h3C, 16'hE850); poke_hw(32'h3E, 16'h5F01); // ldrex r5,[r0,#4]
+            poke_hw(32'h40, 16'hE840); poke_hw(32'h42, 16'h1600); // strex r6,r1,[r0] mismatch
+            poke_hw(32'h44, 16'hE850); poke_hw(32'h46, 16'h7F00); // ldrex r7,[r0]
+            poke_hw(32'h48, 16'hF3BF); poke_hw(32'h4A, 16'h8F2F); // clrex
+            poke_hw(32'h4C, 16'hE840); poke_hw(32'h4E, 16'h2800); // strex r8,r2,[r0] Open
+            poke_hw(32'h50, 16'hF8C0); poke_hw(32'h52, 16'hB008); // str.w r11,[r0,#8]
+            poke_hw(32'h54, 16'hE850); poke_hw(32'h56, 16'h9F02); // ldrex r9,[r0,#8]
+            poke_hw(32'h58, 16'h6081);             // str r1,[r0,#8] (tag survives)
+            poke_hw(32'h5A, 16'hE840); poke_hw(32'h5C, 16'hBA02); // strex r10,r11,[r0,#8] hit
+            poke_hw(32'h5E, 16'hDF00);             // svc 0
+            do_reset;
+            run_to_halt(500, ok);
+            check(ok, "s74: no halt within cycle cap");
+            if (ok) begin
+                check(halt_cause === HALT_SVC, "s74: halt cause != SVC");
+                chk_reg( 0, 32'h2000_1000, "s74");
+                chk_reg( 1, 32'h2134_8765, "s74");
+                chk_reg( 2, 32'h2134_8765, "s74");  // ldrex word0
+                chk_reg( 3, 32'h0000_0000, "s74");  // strex hit
+                chk_reg( 4, 32'h0000_0001, "s74");  // strex Open
+                chk_reg( 5, 32'hDEAD_BEEF, "s74");  // ldrex word1
+                chk_reg( 6, 32'h0000_0001, "s74");  // strex mismatch
+                chk_reg( 7, 32'h2134_8765, "s74");  // ldrex word0
+                chk_reg( 8, 32'h0000_0001, "s74");  // strex after clrex
+                chk_reg( 9, 32'h0000_CDAB, "s74");  // ldrex word2
+                chk_reg(10, 32'h0000_0000, "s74");  // strex hit (tag survived)
+                chk_reg(11, 32'h0000_CDAB, "s74");
+                chk_reg(12, 32'h0000_0005, "s74");
+                check(u_core.n_flag === 1'b0, "s74 N unchanged");
+                check(u_core.z_flag === 1'b1, "s74 Z unchanged");
+                check(u_core.c_flag === 1'b1, "s74 C unchanged");
+                check(u_core.v_flag === 1'b0, "s74 V unchanged");
+                chk_word(1024, 32'h2134_8765, "s74");  // mem[0] never written
+                chk_word(1025, 32'hDEAD_BEEF, "s74");  // mem[1] never written
+                chk_word(1026, 32'h0000_CDAB, "s74");  // mem[2] restored by strex
+            end
+
+            // s74b: step-16 byte/halfword exclusive forms (LDREXB/LDREXH/
+            //      STREXB/STREXH) over the word-granular monitor.  A byte
+            //      load zero-extends, a halfword load zero-extends, a store
+            //      to a different word fails (status 1, no access), and a
+            //      store to a different byte inside the same tagged word
+            //      block hits (IMPLEMENTATION DEFINED region size: one
+            //      4-byte block per tag).
+            clear_sram;
+            clear_rom_head;
+            u_rom.mem[0] = 32'h2000_1800;   // initial MSP (clear of data)
+            u_rom.mem[1] = 32'h0000_0009;   // reset vector -> 0x08 | 1
+            poke_hw(32'h08, 16'hF241); poke_hw(32'h0A, 16'h0110); // movw r1,#0x1010
+            poke_hw(32'h0C, 16'hF2C2); poke_hw(32'h0E, 16'h0100); // movt r1,#0x2000
+            poke_hw(32'h10, 16'hF241); poke_hw(32'h12, 16'h0214); // movw r2,#0x1014
+            poke_hw(32'h14, 16'hF2C2); poke_hw(32'h16, 16'h0200); // movt r2,#0x2000
+            poke_hw(32'h18, 16'hF64C); poke_hw(32'h1A, 16'h55EF); // movw r5,#0xCDEF
+            poke_hw(32'h1C, 16'hF6C8); poke_hw(32'h1E, 16'h15AB); // movt r5,#0x89AB
+            poke_hw(32'h20, 16'h600D);             // str r5,[r1]
+            poke_hw(32'h22, 16'h6015);             // str r5,[r2]
+            poke_hw(32'h24, 16'hE8D1); poke_hw(32'h26, 16'h3F4F); // ldrexb r3,[r1]
+            poke_hw(32'h28, 16'hF240); poke_hw(32'h2A, 16'h0337); // movw r3,#0x37
+            poke_hw(32'h2C, 16'hE8C1); poke_hw(32'h2E, 16'h3F46); // strexb r6,r3,[r1] hit
+            poke_hw(32'h30, 16'hE8C1); poke_hw(32'h32, 16'h3F47); // strexb r7,r3,[r1] Open
+            poke_hw(32'h34, 16'hE8D2); poke_hw(32'h36, 16'h4F5F); // ldrexh r4,[r2]
+            poke_hw(32'h38, 16'hF240); poke_hw(32'h3A, 16'h2448); // movw r4,#0x248
+            poke_hw(32'h3C, 16'hE8C2); poke_hw(32'h3E, 16'h4F58); // strexh r8,r4,[r2] hit
+            poke_hw(32'h40, 16'hE8D2); poke_hw(32'h42, 16'h9F5F); // ldrexh r9,[r2]
+            poke_hw(32'h44, 16'hE8C1); poke_hw(32'h46, 16'h9F4A); // strexb r10,r9,[r1] mismatch
+            poke_hw(32'h48, 16'hF241); poke_hw(32'h4A, 16'h0011); // movw r0,#0x1011
+            poke_hw(32'h4C, 16'hF2C2); poke_hw(32'h4E, 16'h0000); // movt r0,#0x2000
+            poke_hw(32'h50, 16'hE8D1); poke_hw(32'h52, 16'hBF4F); // ldrexb r11,[r1]
+            poke_hw(32'h54, 16'hE8C0); poke_hw(32'h56, 16'hBF4C); // strexb r12,r11,[r0] same word
+            poke_hw(32'h58, 16'hDF00);             // svc 0
+            do_reset;
+            run_to_halt(500, ok);
+            check(ok, "s74b: no halt within cycle cap");
+            if (ok) begin
+                check(halt_cause === HALT_SVC, "s74b: halt cause != SVC");
+                chk_reg( 0, 32'h2000_1011, "s74b");
+                chk_reg( 1, 32'h2000_1010, "s74b");
+                chk_reg( 2, 32'h2000_1014, "s74b");
+                chk_reg( 3, 32'h0000_0037, "s74b");  // movw r3,#0x37
+                chk_reg( 4, 32'h0000_0248, "s74b");  // movw r4,#0x248
+                chk_reg( 5, 32'h89AB_CDEF, "s74b");
+                chk_reg( 6, 32'h0000_0000, "s74b");  // strexb hit
+                chk_reg( 7, 32'h0000_0001, "s74b");  // strexb Open
+                chk_reg( 8, 32'h0000_0000, "s74b");  // strexh hit
+                chk_reg( 9, 32'h0000_0248, "s74b");  // ldrexh word B
+                chk_reg(10, 32'h0000_0001, "s74b");  // strexb cross-word mismatch
+                chk_reg(11, 32'h0000_0037, "s74b");  // ldrexb word A
+                chk_reg(12, 32'h0000_0000, "s74b");  // strexb same-word hit
+                chk_word(1028, 32'h89AB_3737, "s74b");  // word A: 37 37 AB 89
+                chk_word(1029, 32'h89AB_0248, "s74b");  // word B: 48 02 AB 89
+            end
+
+            // s74c..s74t: step-16 UNDEF guards, hand-encoded (gas rejects
+            //      every corner).  t/d in {13,15}, n==15, d==n, d==t, and
+            //      the reserved hw2 nibble / size fields of the B/H forms.
+            run_hw_image("s74c ldrex t13",   16'hE850, 16'hDF00, 16'h0000, 16'h0000, 16'h0000, 2, HALT_UNDEF);
+            run_hw_image("s74d ldrex t15",   16'hE850, 16'hFF00, 16'h0000, 16'h0000, 16'h0000, 2, HALT_UNDEF);
+            run_hw_image("s74e ldrex n15",   16'hE85F, 16'h1F00, 16'h0000, 16'h0000, 16'h0000, 2, HALT_UNDEF);
+            run_hw_image("s74f ldrex nib",   16'hE850, 16'h1E00, 16'h0000, 16'h0000, 16'h0000, 2, HALT_UNDEF);
+            run_hw_image("s74g strex d13",   16'hE840, 16'h1D00, 16'h0000, 16'h0000, 16'h0000, 2, HALT_UNDEF);
+            run_hw_image("s74h strex d15",   16'hE840, 16'h1F00, 16'h0000, 16'h0000, 16'h0000, 2, HALT_UNDEF);
+            run_hw_image("s74i strex t13",   16'hE840, 16'hD200, 16'h0000, 16'h0000, 16'h0000, 2, HALT_UNDEF);
+            run_hw_image("s74j strex t15",   16'hE840, 16'hF100, 16'h0000, 16'h0000, 16'h0000, 2, HALT_UNDEF);
+            run_hw_image("s74k strex n15",   16'hE84F, 16'h2100, 16'h0000, 16'h0000, 16'h0000, 2, HALT_UNDEF);
+            run_hw_image("s74l strex d==n",  16'hE840, 16'h1000, 16'h0000, 16'h0000, 16'h0000, 2, HALT_UNDEF);
+            run_hw_image("s74m strex d==t",  16'hE840, 16'h2200, 16'h0000, 16'h0000, 16'h0000, 2, HALT_UNDEF);
+            run_hw_image("s74n ldrexb t15",  16'hE8D0, 16'hFF4F, 16'h0000, 16'h0000, 16'h0000, 2, HALT_UNDEF);
+            run_hw_image("s74o ldrexb nib",  16'hE8D1, 16'h1F40, 16'h0000, 16'h0000, 16'h0000, 2, HALT_UNDEF);
+            run_hw_image("s74p ldrexh size", 16'hE8D1, 16'h4F0F, 16'h0000, 16'h0000, 16'h0000, 2, HALT_UNDEF);
+            run_hw_image("s74q strexb d13",  16'hE8C0, 16'h1F4D, 16'h0000, 16'h0000, 16'h0000, 2, HALT_UNDEF);
+            run_hw_image("s74r strexb size", 16'hE8C0, 16'h1F06, 16'h0000, 16'h0000, 16'h0000, 2, HALT_UNDEF);
+            run_hw_image("s74s strexb n15",  16'hE8CF, 16'h1F46, 16'h0000, 16'h0000, 16'h0000, 2, HALT_UNDEF);
+            run_hw_image("s74t strexh d==t", 16'hE8C1, 16'h3F43, 16'h0000, 16'h0000, 16'h0000, 2, HALT_UNDEF);
+
+            // s75: step-16 IT-slot gating across the load/store/block/UDF
+            //      classes.  A slot whose IT condition is false has no
+            //      effect at all (no transfer, no writeback, no halt, no
+            //      monitor tag) and ITSTATE still advances; a true slot runs
+            //      normally.  Phases: itt-eq runs both; ite-ne skips the
+            //      LDREX (so a following STREX fails, proving no tag);
+            //      itte-eq runs two and skips the E slot; itt-eq with Z=0
+            //      skips a PUSH (SP untouched) and a MOV; ite-ne with Z=0
+            //      runs a POP and skips a MOV; it-eq with Z=0 skips a UDF
+            //      (no UNDEF halt).
+            clear_sram;
+            clear_rom_head;
+            u_sram.mem[32'h600] = 32'h0000_55AA;  // pop source at 0x20001800
+            u_rom.mem[0] = 32'h2000_1800;   // initial MSP = pop source
+            u_rom.mem[1] = 32'h0000_0009;   // reset vector -> 0x08 | 1
+            poke_hw(32'h08, 16'hF241); poke_hw(32'h0A, 16'h0000); // movw r0,#0x1000
+            poke_hw(32'h0C, 16'hF2C2); poke_hw(32'h0E, 16'h0000); // movt r0,#0x2000
+            poke_hw(32'h10, 16'hF240); poke_hw(32'h12, 16'h0177); // movw r1,#0x77
+            poke_hw(32'h14, 16'h6001);             // str r1,[r0]
+            poke_hw(32'h16, 16'h2505);             // movs r5,#5
+            poke_hw(32'h18, 16'h2D05);             // cmp r5,#5 (Z=1)
+            poke_hw(32'h1A, 16'hBF04);             // itt eq
+            poke_hw(32'h1C, 16'h6802);             // ldreq r2,[r0]
+            poke_hw(32'h1E, 16'h6002);             // streq r2,[r0]
+            poke_hw(32'h20, 16'hBF14);             // ite ne
+            poke_hw(32'h22, 16'hE850); poke_hw(32'h24, 16'h3F00); // ldrexne r3,[r0] skipped
+            poke_hw(32'h26, 16'hBF00);             // nopeq
+            poke_hw(32'h28, 16'hE840); poke_hw(32'h2A, 16'h1400); // strex r4,r1,[r0] Open
+            poke_hw(32'h2C, 16'hE850); poke_hw(32'h2E, 16'h5F00); // ldrex r5,[r0]
+            poke_hw(32'h30, 16'hE840); poke_hw(32'h32, 16'h5600); // strex r6,r5,[r0] hit
+            poke_hw(32'h34, 16'hF240); poke_hw(32'h36, 16'h0A99); // movw r10,#0x99
+            poke_hw(32'h38, 16'hBF06);             // itte eq
+            poke_hw(32'h3A, 16'hF04F); poke_hw(32'h3C, 16'h0811); // moveq.w r8,#0x11
+            poke_hw(32'h3E, 16'hF04F); poke_hw(32'h40, 16'h0922); // moveq.w r9,#0x22
+            poke_hw(32'h42, 16'hF04F); poke_hw(32'h44, 16'h0A33); // movne.w r10,#0x33 skipped
+            poke_hw(32'h46, 16'hF05F); poke_hw(32'h48, 16'h0B01); // movs.w r11,#1
+            poke_hw(32'h4A, 16'hF1BB); poke_hw(32'h4C, 16'h0F02); // cmp.w r11,#2 (Z=0)
+            poke_hw(32'h4E, 16'hF240); poke_hw(32'h50, 16'h0C77); // movw r12,#0x77
+            poke_hw(32'h52, 16'hBF04);             // itt eq (Z=0: both skipped)
+            poke_hw(32'h54, 16'hB404);             // pusheq {r2} skipped
+            poke_hw(32'h56, 16'hF04F); poke_hw(32'h58, 16'h0C00); // moveq.w r12,#0 skipped
+            poke_hw(32'h5A, 16'hBF14);             // ite ne (Z=0)
+            poke_hw(32'h5C, 16'hBC08);             // popne {r3} runs
+            poke_hw(32'h5E, 16'h24FF);             // moveq r4,#0xFF skipped
+            poke_hw(32'h60, 16'hBF08);             // it eq (Z=0)
+            poke_hw(32'h62, 16'hDE00);             // udfeq #0 skipped
+            poke_hw(32'h64, 16'h21EE);             // movs r1,#0xEE
+            poke_hw(32'h66, 16'hDF00);             // svc 0
+            do_reset;
+            run_to_halt(500, ok);
+            check(ok, "s75: no halt within cycle cap");
+            if (ok) begin
+                check(halt_cause === HALT_SVC, "s75: halt cause != SVC");
+                chk_reg( 0, 32'h2000_1000, "s75");
+                chk_reg( 1, 32'h0000_00EE, "s75");  // stream continued past UDF
+                chk_reg( 2, 32'h0000_0077, "s75");  // itt-eq ldreq ran
+                chk_reg( 3, 32'h0000_55AA, "s75");  // ite-ne popne ran
+                chk_reg( 4, 32'h0000_0001, "s75");  // strex Open; moveq skipped
+                chk_reg( 5, 32'h0000_0077, "s75");  // ldrex word0
+                chk_reg( 6, 32'h0000_0000, "s75");  // strex hit
+                chk_reg( 8, 32'h0000_0011, "s75");  // itte-eq slot1 ran
+                chk_reg( 9, 32'h0000_0022, "s75");  // itte-eq slot2 ran
+                chk_reg(10, 32'h0000_0099, "s75");  // itte-eq E slot skipped
+                chk_reg(11, 32'h0000_0001, "s75");  // movs r11,#1
+                chk_reg(12, 32'h0000_0077, "s75");  // itt-eq moveq skipped
+                chk_reg(13, 32'h2000_1804, "s75");  // popne advanced SP
+                chk_word(1024, 32'h0000_0077, "s75");  // mem[0]: streq/strex hit
+            end
+
+            // s75b: step-16 IT-slot gating of a HALT-class instruction — a
+            //      true-slot SVC fires (hand encoding: gas rejects SVC
+            //      inside an IT block).  The movs r1,#7 after the block must
+            //      NOT run, proving the SVC halted at its own address rather
+            //      than being skipped.
+            clear_rom_head;
+            u_rom.mem[0] = 32'h2000_1000;   // initial MSP
+            u_rom.mem[1] = 32'h0000_0009;   // reset vector -> 0x08 | 1
+            poke_hw(32'h08, 16'h2000);             // movs r0,#0 (Z=1)
+            poke_hw(32'h0A, 16'hBF08);             // it eq
+            poke_hw(32'h0C, 16'hDF00);             // svc 0 (true slot -> halt)
+            poke_hw(32'h0E, 16'h2107);             // movs r1,#7 (must not run)
+            poke_hw(32'h10, 16'hDF00);             // svc 0
+            do_reset;
+            run_to_halt(300, ok);
+            check(ok, "s75b: no halt within cycle cap");
+            if (ok) begin
+                check(halt_cause === HALT_SVC, "s75b: halt cause != SVC");
+                chk_reg( 1, 32'h0000_0000, "s75b");  // movs r1,#7 never ran
+            end
         end
     endtask
 

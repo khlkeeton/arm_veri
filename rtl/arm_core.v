@@ -357,6 +357,8 @@ module arm_core (
                                   //     writeback value is base +/- imm8)
     reg         d_ls_wb;          // T3: W==1 — write base back after the
                                   //     transfer (target = Rn = rd_a)
+    reg         d_ls_excl;        // step 16: exclusive transfer (LDREX*/
+                                  //   STREX*): tag/check the local monitor
     // ---- branch control ----
     reg  [2:0]  d_br_kind;        // 0 none,1 B/B<cond>,2 CBZ,3 CBNZ,4 BX,5 BLX,
                                   // 6 BL .W (32-bit, links LR)
@@ -373,6 +375,7 @@ module arm_core (
     // ---- misc instruction control ----
     reg         d_it_en;          // IT instruction: load ITSTATE from ir[7:0]
     reg         d_nop;            // NOP hint
+    reg         d_clr_excl;       // step 16: CLREX — ClearExclusiveLocal()
     // ---- halt control ----
     reg  [2:0]  d_halt_cause;
 
@@ -590,6 +593,22 @@ module arm_core (
     wire [31:0] ls_addr  = ls_base + (d_ls_post ? 32'd0 : ls_off);
     wire [31:0] ls_wbval = ls_base + ls_off;
 
+    // ---- step 16: local exclusive monitor (A3.4 / A3.4.1) ----
+    // Single processor and no shareable memory in this model, so only the
+    // local monitor exists: one word-granular tag.  A successful exclusive
+    // load calls SetExclusiveMonitors() (MarkExclusiveLocal) and tags
+    // WordAlign(address); ExclusiveMonitorsPass() on a store hits while the
+    // tag matches; ClearExclusiveLocal() (CLREX) clears it.  A3.4.1 resets
+    // the monitor to Open on every Store-Exclusive attempt, pass or fail,
+    // so S_STR_REQ clears it unconditionally for d_ls_excl.  The transfer
+    // size passed to Mark/IsExclusiveLocal is absorbed by the IMPLEMENTATION
+    // DEFINED region size (>= size, aligned to itself), so one 4-byte tag
+    // block per size is a legal choice; aligned exclusive accesses never
+    // straddle a word, so the tag compare alone decides the hit.
+    reg         excl_valid;       // 1 = Exclusive Access state
+    reg  [29:0] excl_tag;         // WordAlign(tagged address) = addr[31:2]
+    wire        excl_hit  = excl_valid && (ls_addr[31:2] == excl_tag);
+
     // Load data extraction (size/sign from the decoder; address is stable).
     wire [15:0] ld_half = ls_addr[1] ? m_rdata[31:16] : m_rdata[15:0];
     wire [7:0]  ld_byte = (ls_addr[1:0] == 2'd0) ? m_rdata[7:0]  :
@@ -735,6 +754,7 @@ module arm_core (
         d_ls_rshift  = 2'd0;
         d_ls_post    = 1'b0;
         d_ls_wb      = 1'b0;
+        d_ls_excl    = 1'b0;
         d_br_kind    = 3'd0;
         d_br_target  = 32'd0;
         d_br_taken   = 1'b0;
@@ -746,6 +766,7 @@ module arm_core (
         d_bt_db      = 1'b0;
         d_it_en      = 1'b0;
         d_nop        = 1'b0;
+        d_clr_excl   = 1'b0;
         d_halt_cause = HALT_NONE;
 
         case (ir[15:11])
@@ -1469,6 +1490,13 @@ module arm_core (
         //     (unprivileged) space — LDRBT/LDRHT/LDRT/LDRSBT/LDRSHT/
         //     STRT/STRBT/STRHT — which behaves as an unindexed add of
         //     imm8 with no writeback.  See docs/ENCODINGS.md.
+        //   * exclusive memory family (step 16) — ir[15:11]==11101 with
+        //     ir[10]==0, ir[9:8]==00 and ir[6:4] in {100, 101}: the six
+        //     LDREX/LDREXB/LDREXH/STREX/STREXB/STREXH encodings, backed by a
+        //     one-tag word-granular local exclusive monitor (A3.4.1), plus
+        //     the CLREX misc-control hint that clears it.  IT slots gate
+        //     every allocated class uniformly at S_DEC (step 16).  See
+        //     docs/ENCODINGS.md.
         //   * multiply/divide family (step 9) — ir[15:11]==11111 with
         //     ir[10:8]==011 and op=ir[7:4] in {0000 (MLA/MLS/MUL slot,
         //     Ra==1111 redirects to MUL T2), 1000 SMULL, 1001 SDIV,
@@ -1519,6 +1547,88 @@ module arm_core (
                         cls = CLS_UNDEF;
                     else
                         cls = CLS_BT;
+                end
+            end else if (ir[15:11] == 5'b11101 && ir[10] == 1'b0 &&
+                          ir[9:8] == 2'b00 &&
+                          (ir[6:4] == 3'b100 || ir[6:4] == 3'b101)) begin
+                // ---- step 16: exclusive memory family ----
+                // A7.7.52 LDREX / A7.7.53 LDREXB / A7.7.54 LDREXH and
+                // A7.7.167 STREX / A7.7.168 STREXB / A7.7.169 STREXH
+                // (CLREX lives in the misc control space below).  hw1 =
+                // 11101 000 {ir[7:4]} Rn with ir[7:4] in {0100 STREX, 0101
+                // LDREX, 1100 STRExB/H, 1101 LDRExB/H}; the B/H forms carry
+                // hw2 = Rt 1111 {0100 byte, 0101 halfword} {Rd for stores /
+                // 1111 for loads} and take no offset; the word forms use
+                // hw2[7:0] = imm8 (offset = imm8*4, 0-1020) with hw2[11:8]
+                // = Rd (STREX) / 1111 (LDREX).  Every UNPREDICTABLE corner
+                // the pages pin down becomes UNDEF: t IN {13,15} and n==15
+                // for the loads, plus d IN {13,15}, d==n and d==t for the
+                // stores; SP as Rn is permitted everywhere.
+                cls       = CLS_UNDEF;
+                rd_a      = ir[3:0];              // Rn (base, SP permitted)
+                d_ls_excl = 1'b1;
+                if (ir[7] == 1'b0) begin
+                    // word forms: ir[7:4] = 0100 STREX / 0101 LDREX
+                    d_imm     = {ir2[7:0], 2'b00};  // ZeroExtend(imm8:'00')
+                    d_ls_size = 2'b00;
+                    if (ir[4] == 1'b0) begin
+                        // STREX: hw2 = Rt Rd imm8; Rd = rd_b is the status
+                        // destination, Rt = rd_c the store source.
+                        rd_b  = ir2[11:8];
+                        rd_c  = ir2[15:12];
+                        if (ir2[11:8] == 4'd13 || ir2[11:8] == 4'd15 ||
+                            ir2[15:12] == 4'd13 || ir2[15:12] == 4'd15 ||
+                            ir[3:0] == 4'd15 ||
+                            ir2[11:8] == ir[3:0] ||
+                            ir2[11:8] == ir2[15:12])
+                            cls = CLS_UNDEF;      // d/t corners, n==15, d==n,
+                                                  // d==t -> UNPREDICTABLE
+                        else
+                            cls = CLS_STR;
+                    end else begin
+                        // LDREX: hw2 = Rt 1111 imm8
+                        d_ls_rt = ir2[15:12];
+                        if (ir2[11:8] != 4'b1111)
+                            cls = CLS_UNDEF;      // reserved hw2 nibble
+                        else if (ir2[15:12] == 4'd13 || ir2[15:12] == 4'd15 ||
+                                 ir[3:0] == 4'd15)
+                            cls = CLS_UNDEF;      // t IN {13,15} || n == 15
+                        else
+                            cls = CLS_LDR;
+                    end
+                end else begin
+                    // byte/halfword forms: ir[7:4] = 1100 STRExB/H /
+                    // 1101 LDRExB/H; hw2 = Rt 1111 {size} {Rd/1111}
+                    d_imm     = 32'd0;            // address = R[n]
+                    d_ls_size = (ir2[7:4] == 4'b0100) ? 2'b10 : 2'b01;
+                    if (ir2[11:8] != 4'b1111)
+                        cls = CLS_UNDEF;          // reserved hw2 nibble
+                    else if (ir2[7:4] != 4'b0100 && ir2[7:4] != 4'b0101)
+                        cls = CLS_UNDEF;          // reserved size field
+                    else if (ir[4] == 1'b0) begin
+                        // STREXB/STREXH: hw2[3:0] = Rd
+                        rd_b  = ir2[3:0];
+                        rd_c  = ir2[15:12];
+                        if (ir2[3:0] == 4'd13 || ir2[3:0] == 4'd15 ||
+                            ir2[15:12] == 4'd13 || ir2[15:12] == 4'd15 ||
+                            ir[3:0] == 4'd15 ||
+                            ir2[3:0] == ir[3:0] ||
+                            ir2[3:0] == ir2[15:12])
+                            cls = CLS_UNDEF;      // d/t corners, n==15, d==n,
+                                                  // d==t -> UNPREDICTABLE
+                        else
+                            cls = CLS_STR;
+                    end else begin
+                        // LDREXB/LDREXH: hw2[3:0] = 1111
+                        d_ls_rt = ir2[15:12];
+                        if (ir2[3:0] != 4'b1111)
+                            cls = CLS_UNDEF;      // reserved hw2 nibble
+                        else if (ir2[15:12] == 4'd13 || ir2[15:12] == 4'd15 ||
+                                 ir[3:0] == 4'd15)
+                            cls = CLS_UNDEF;      // t IN {13,15} || n == 15
+                        else
+                            cls = CLS_LDR;
+                    end
                 end
             end else if (ir[15:11] == 5'b11101 && ir[10] == 1'b0) begin
                 // ---- data processing (shifted register), Table A5-22 ----
@@ -1787,7 +1897,10 @@ module arm_core (
                             // block -> UNDEF; unassigned opc values are
                             // "UNDEFINED in Armv7-M".
                             case (ir2[7:4])
-                            4'b0010:   d_nop = 1'b1;   // CLREX
+                            4'b0010: begin             // CLREX
+                                d_nop      = 1'b1;
+                                d_clr_excl = 1'b1;    // step 16:
+                            end                        // ClearExclusiveLocal
                             4'b0100: begin             // DSB / SSBB / PSSBB
                                 if (in_it && (ir2[3:0] == 4'b0000 ||
                                               ir2[3:0] == 4'b0100))
@@ -2440,6 +2553,8 @@ module arm_core (
             bt_cur_reg   <= 4'd0;
             bt_count     <= 5'd0;
             bt_wb_val    <= 32'd0;
+            excl_valid   <= 1'b0;      // step 16: monitor starts Open
+            excl_tag     <= 30'd0;
             // Simulation convenience: clear the register file (real hardware
             // leaves R0-R12 UNKNOWN; R13/R15 come from the vector fetch).
             for (bi = 0; bi < 16; bi = bi + 1)
@@ -2544,51 +2659,73 @@ module arm_core (
             end
             // ---- decode dispatch ----
             S_DEC: begin
-                case (cls)
-                CLS_ALU: state <= S_EXEC;
-                CLS_LDR: state <= S_LDR_REQ;
-                CLS_STR: state <= S_STR_REQ;
-                CLS_BT: begin
-                    bt_count <= popcount5(d_bt_list);
-                    bt_i     <= 5'd0;
-                    case (d_bt_mode)
-                    2'd0: begin
-                        // PUSH: SP pre-decrements; stores run up from there
-                        bt_addr   <= regs[13] - {25'd0, popcount5(d_bt_list), 2'b00};
-                        bt_wb_val <= regs[13] - {25'd0, popcount5(d_bt_list), 2'b00};
+                // Step 16: uniform IT-slot gating (A7.3.3 / A4.2.1): every
+                // allocated instruction decoded inside an IT block (not the
+                // IT itself — IT-inside-IT is UNDEF'd by the decoder) is
+                // conditional on IT[7:4]; ITSTATE advances whether the slot
+                // executes or is skipped, and a skipped slot has no effect
+                // at all — no transfer, no writeback, no halt.  UNDEF'd
+                // encodings are not instructions the conditional-execution
+                // model covers, so they keep halting unconditionally.
+                // S_EXEC carries the same rule for the ALU/branch/hint
+                // classes, which dispatch through it — so both the advance
+                // and the skip here must exclude CLS_ALU: a skipped ALU
+                // slot has to reach S_EXEC, which advances ITSTATE whether
+                // the slot executes or not (skipping it here would freeze
+                // the block, and advancing it here would advance twice).
+                if (in_it && !d_it_en && (cls != CLS_ALU))
+                    itstate <= (itstate[2:0] == 3'd0) ? 8'd0
+                                                      : {itstate[7:5], itstate[4:0] << 1};
+                if (in_it && !d_it_en && !cond_pass &&
+                    (cls != CLS_UNDEF) && (cls != CLS_ALU)) begin
+                    state <= S_FETCH;      // skipped IT slot: no effect
+                end else begin
+                    case (cls)
+                    CLS_ALU: state <= S_EXEC;
+                    CLS_LDR: state <= S_LDR_REQ;
+                    CLS_STR: state <= S_STR_REQ;
+                    CLS_BT: begin
+                        bt_count <= popcount5(d_bt_list);
+                        bt_i     <= 5'd0;
+                        case (d_bt_mode)
+                        2'd0: begin
+                            // PUSH: SP pre-decrements; stores run up from there
+                            bt_addr   <= regs[13] - {25'd0, popcount5(d_bt_list), 2'b00};
+                            bt_wb_val <= regs[13] - {25'd0, popcount5(d_bt_list), 2'b00};
+                        end
+                        2'd1: begin
+                            // POP: SP updated first; loads run up from the old SP
+                            bt_addr  <= regs[13];
+                            regs[13] <= regs[13] + {25'd0, popcount5(d_bt_list), 2'b00};
+                        end
+                        default: begin
+                            // STM / LDM (T1 and T2): IA transfers start at the
+                            // base value and write back base + 4*count; DB
+                            // (STMDB/LDMDB .W, T2 only) transfers start 4*count
+                            // below the base and write back base - 4*count.
+                            bt_addr   <= d_bt_db
+                                         ? (regs[d_bt_base]
+                                            - {25'd0, popcount5(d_bt_list), 2'b00})
+                                         :  regs[d_bt_base];
+                            bt_wb_val <= d_bt_db
+                                         ? (regs[d_bt_base]
+                                            - {25'd0, popcount5(d_bt_list), 2'b00})
+                                         : (regs[d_bt_base]
+                                            + {25'd0, popcount5(d_bt_list), 2'b00});
+                        end
+                        endcase
+                        state <= S_BT_REQ;
                     end
-                    2'd1: begin
-                        // POP: SP updated first; loads run up from the old SP
-                        bt_addr  <= regs[13];
-                        regs[13] <= regs[13] + {25'd0, popcount5(d_bt_list), 2'b00};
+                    CLS_HALT: begin
+                        halt_cause_r <= d_halt_cause;
+                        state <= S_HALT;
                     end
-                    default: begin
-                        // STM / LDM (T1 and T2): IA transfers start at the
-                        // base value and write back base + 4*count; DB
-                        // (STMDB/LDMDB .W, T2 only) transfers start 4*count
-                        // below the base and write back base - 4*count.
-                        bt_addr   <= d_bt_db
-                                     ? (regs[d_bt_base]
-                                        - {25'd0, popcount5(d_bt_list), 2'b00})
-                                     :  regs[d_bt_base];
-                        bt_wb_val <= d_bt_db
-                                     ? (regs[d_bt_base]
-                                        - {25'd0, popcount5(d_bt_list), 2'b00})
-                                     : (regs[d_bt_base]
-                                        + {25'd0, popcount5(d_bt_list), 2'b00});
+                    default: begin // CLS_UNDEF
+                        halt_cause_r <= HALT_UNDEF;
+                        state <= S_HALT;
                     end
                     endcase
-                    state <= S_BT_REQ;
                 end
-                CLS_HALT: begin
-                    halt_cause_r <= d_halt_cause;
-                    state <= S_HALT;
-                end
-                default: begin // CLS_UNDEF
-                    halt_cause_r <= HALT_UNDEF;
-                    state <= S_HALT;
-                end
-                endcase
             end
             // ---- single-cycle execute ----
             S_EXEC: begin : exec_state
@@ -2600,6 +2737,8 @@ module arm_core (
                     itstate <= (itstate[2:0] == 3'd0) ? 8'd0
                                                       : {itstate[7:5], itstate[4:0] << 1};
                 if (cond_pass) begin
+                    if (d_clr_excl)
+                        excl_valid <= 1'b0;   // CLREX: ClearExclusiveLocal
                     if (d_it_en) begin
                         itstate <= ir[7:0];       // ITSTATE <= firstcond:mask
                     end else if (!d_nop && (d_br_kind != 3'd0)) begin
@@ -2702,6 +2841,12 @@ module arm_core (
                         end
                     end else begin
                         regs[d_ls_rt] <= ld_ext;
+                        // step 16: SetExclusiveMonitors() — tag the word
+                        // block the exclusive load landed in.
+                        if (d_ls_excl) begin
+                            excl_valid <= 1'b1;
+                            excl_tag   <= ls_addr[31:2];
+                        end
                         // T3/T4 writeback: Rn <= offset_addr.  The decoder
                         // UNDEFs wback && Rn==Rt, so the two writes never
                         // target the same register.
@@ -2717,30 +2862,45 @@ module arm_core (
             // store to lane L drives wdata[8*L +: 8] and a halfword store
             // to lane 2 drives wdata[31:16].
             S_STR_REQ: begin
-                m_req  <= 1'b1;
-                m_addr <= ls_addr;
-                m_we   <= 1'b1;
-                case (d_ls_size)
-                    2'b00: begin                    // word
-                        m_wdata <= rc_data;
-                        m_strb  <= 4'b1111;
-                    end
-                    2'b01: begin                    // halfword
-                        m_wdata <= ls_addr[1] ? {rc_data[15:0], 16'd0}
-                                              : {16'd0, rc_data[15:0]};
-                        m_strb  <= ls_addr[1] ? 4'b1100 : 4'b0011;
-                    end
-                    default: begin                  // byte
-                        case (ls_addr[1:0])
-                            2'd0: m_wdata <= {24'd0, rc_data[7:0]};
-                            2'd1: m_wdata <= {16'd0, rc_data[7:0], 8'd0};
-                            2'd2: m_wdata <= {8'd0,  rc_data[7:0], 16'd0};
-                            default: m_wdata <= {rc_data[7:0], 24'd0};
-                        endcase
-                        m_strb <= 4'b0001 << ls_addr[1:0];
-                    end
-                endcase
-                state <= S_STR_W;
+                // step 16: A3.4.1 resets the local monitor to Open on every
+                // Store-Exclusive attempt, pass or fail, so the tag dies
+                // here regardless of the outcome below.
+                if (d_ls_excl)
+                    excl_valid <= 1'b0;
+                if (d_ls_excl && !excl_hit) begin
+                    // Monitor miss or Open: the store does not take place,
+                    // status value 1 is returned and no bus access happens.
+                    // (m_req is already low outside the _REQ states; driving
+                    // it explicitly keeps the no-access intent unambiguous.)
+                    m_req      <= 1'b0;
+                    regs[rd_b] <= 32'd1;
+                    state      <= S_FETCH;
+                end else begin
+                    m_req  <= 1'b1;
+                    m_addr <= ls_addr;
+                    m_we   <= 1'b1;
+                    case (d_ls_size)
+                        2'b00: begin                    // word
+                            m_wdata <= rc_data;
+                            m_strb  <= 4'b1111;
+                        end
+                        2'b01: begin                    // halfword
+                            m_wdata <= ls_addr[1] ? {rc_data[15:0], 16'd0}
+                                                  : {16'd0, rc_data[15:0]};
+                            m_strb  <= ls_addr[1] ? 4'b1100 : 4'b0011;
+                        end
+                        default: begin                  // byte
+                            case (ls_addr[1:0])
+                                2'd0: m_wdata <= {24'd0, rc_data[7:0]};
+                                2'd1: m_wdata <= {16'd0, rc_data[7:0], 8'd0};
+                                2'd2: m_wdata <= {8'd0,  rc_data[7:0], 16'd0};
+                                default: m_wdata <= {rc_data[7:0], 24'd0};
+                            endcase
+                            m_strb <= 4'b0001 << ls_addr[1:0];
+                        end
+                    endcase
+                    state <= S_STR_W;
+                end
             end
             S_STR_W: begin
                 m_req <= 1'b0;
@@ -2749,6 +2909,10 @@ module arm_core (
                         halt_cause_r <= HALT_BUSERR;
                         state <= S_HALT;
                     end else begin
+                        // step 16: ExclusiveMonitorsPass() held — the store
+                        // took place, so the status value is 0.
+                        if (d_ls_excl)
+                            regs[rd_b] <= 32'd0;
                         // T3/T4 writeback: Rn <= offset_addr (post-indexed
                         // stores write back after the base-address store).
                         if (d_ls_wb)

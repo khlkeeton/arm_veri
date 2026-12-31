@@ -1432,6 +1432,32 @@ reset:
     bne.w fail                   @ NE still false -> not taken (correct)
     cmp  r4, #4                  @ Z=1 -> NE false
     bne.w fail                   @ not taken (correct)
+    @ ---- [19] Exclusive memory family (step 16) ----
+    @ SoC 32-bit fetch path for LDREX/STREX/CLREX: a matching store
+    @ round-trips (status 0), a stale store fails (status 1, no write), and
+    @ CLREX clears the local tag so the next store fails.  tb_core
+    @ s74/s74b/s74c-t/s75/s75b cover the full monitor lifecycle, the
+    @ byte/halfword forms and every UNDEF guard; this block proves the
+    @ decode and bus path on the SoC.  Fail branches use .w (T3).
+    movw r0, #0x0800
+    movt r0, #0x2000             @ r0 = 0x20000800 (scratch)
+    movw r1, #0x1234
+    movt r1, #0xABCD             @ r1 = 0xABCD1234
+    str  r1, [r0]                @ seed word@0
+    ldrex r2, [r0]               @ r2 = 0xABCD1234, tag word@0
+    cmp  r2, r1
+    bne.w fail
+    strex r3, r2, [r0]           @ hit -> status 0
+    cmp  r3, #0
+    bne.w fail
+    strex r4, r2, [r0]           @ stale (monitor Open) -> status 1
+    cmp  r4, #1
+    bne.w fail
+    ldrex r5, [r0]               @ re-tag, r5 = 0xABCD1234
+    clrex                        @ ClearExclusiveLocal
+    strex r6, r5, [r0]           @ Open after CLREX -> status 1
+    cmp  r6, #1
+    bne.w fail
     b     .L8d
 .L8d:
     @ 8d: LoadWritePC via ldr.w pc (Rt==15): the loaded word carries the
@@ -1468,11 +1494,11 @@ pass:
     .long 0x5A
 .Lw5pc:
     .long .Lw5tgt + 1     @ Thumb bit set, per interworking rules
-    .space 1008           @ keeps .Lw5far beyond the 1020-byte imm8*4
+    .space 940            @ keeps .Lw5far beyond the 1020-byte imm8*4
                           @ range but inside the imm12 4095 limit
-                          @ (trimmed from 1500 -> 1248 -> 1008 as blocks
-                          @ [15] and [18] added code; kept a multiple of
-                          @ 4 so .Lw5far stays aligned)
+                          @ (trimmed from 1500 -> 1248 -> 1008 -> 940 as
+                          @ blocks [15], [18] and [19] added code; kept a
+                          @ multiple of 4 so .Lw5far stays aligned)
 .Lw5far:
     .long 0x3C
     .align 2

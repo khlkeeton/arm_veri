@@ -1201,7 +1201,8 @@ PSSBB), 0101 DMB, 0110 ISB; any other opc is "UNDEFINED in Armv7-M".
 Reserved option fields execute as SY, which is indistinguishable from
 the NOP behaviour here. IT restrictions (spec-confirmed per section):
 ISB, SSBB and PSSBB carry bare `InITBlock()` → UNDEF; DMB, DSB and
-CLREX carry none.
+CLREX carry none. (step 16 upgrades CLREX from a plain NOP to `ClearExclusiveLocal()` — see
+the exclusive memory family section).
 
 **SEVW does not exist in DDI0403E** (Armv8-M only; gas rejects it on
 cortex-m3/m4/m7), so it is out of scope. No 16-bit barrier form exists
@@ -1305,6 +1306,152 @@ hand-encoded only; (3) MOVW/MOVT lane seeding — `movw r9,#0xABCD` +
 `movt r9,#0` gives `0x0000ABCD`, so the halfword at `[r0,#8]` is
 `0xABCD`, not `0x0000`.
 
+### Exclusive memory family (phase 5 step 16)
+
+Seven instructions: **LDREX / STREX** (word, A7.7.52 / A7.7.167),
+**LDREXB / STREXB** (A7.7.53 / A7.7.168), **LDREXH / STREXH** (A7.7.54 /
+A7.7.169) and **CLREX**.  All six memory forms live in the `11101`
+group at `ir[10]==0`, `ir[9:8]==00` and `ir[6:4] in {100, 101}` — in
+Table A5-22 terms the `sr_op = ir[9:5]` slots `00010` (word forms) and
+`00110` (B/H forms), with `ir[4]` selecting store (0) / load (1) in
+both.  Every allocated A5-22 op has `ir[9]=1`, so this subset was
+unallocated there before step 16 and fell to the A5-22 arm's default
+UNDEF; the dedicated arm sits before A5-22, so there is no misdecode
+risk.  Note `ir[7]` is the word/B-H select (0: word with the `imm8*4`
+offset, 1: B/H with the size nibble) and must NOT be constrained by the
+gate — an earlier draft that required `ir[9:7]==000` silently dropped
+the `E8C_`/`E8D_` forms.
+
+| form | hw1 | hw2 | note |
+|------|-----|-----|------|
+| LDREX   | `11101 000 0101 Rn` | `1111 1111 imm8` | offset = imm8*4 (0–1020) |
+| STREX   | `11101 000 0100 Rn` | `Rd  Rt  imm8` | offset = imm8*4 |
+| LDREXB/H | `11101 000 1101 Rn` | `Rt  1111 {size} 1111` | size `0100` byte / `0101` half; no offset |
+| STREXB/H | `11101 000 1100 Rn` | `Rt  1111 {size} Rd` | no offset |
+
+CLREX is the step-14 misc-control `opc = 0010` row (`f3bf 8f2f`); step
+16 keeps its NOP behaviour and adds `d_clr_excl` — `ClearExclusiveLocal()`
+at `S_EXEC` on a passed condition.
+
+**Monitor (A3.4 / A3.4.1).**  Single processor, no shareable memory in
+this model, so only the *local* monitor exists: one tag,
+`excl_tag[29:0] = WordAlign(addr)` plus `excl_valid`.  LDREX* runs
+`SetExclusiveMonitors(address, size)` (MarkExclusiveLocal) and then the
+zero-extending (B/H) load; STREX* runs `ExclusiveMonitorsPass`: tag
+match → the store takes place and `Rd = 0`, otherwise **no bus access
+at all** and `Rd = 1`.  A3.4.1 guarantees that "any non-aborted attempt
+by the same processor to use a Store-Exclusive to modify any address"
+clears the tag, so `S_STR_REQ` clears `excl_valid` on every
+Store-Exclusive attempt, pass or fail.  Two IMPLEMENTATION DEFINED
+choices are pinned down by tests: (1) whether the store takes place on
+an address mismatch — this core stores nothing and returns status 1
+(a mismatch is a software programming error; fault handling is phase
+7); (2) the tagged block size — one 4-byte word per tag, so a
+Store-Exclusive to a different byte of the tagged word hits.  Normal
+(non-exclusive) loads and stores never clear the tag.  `LDREXD`/
+`STREXD` do not exist in Armv7-M (SPEC_NOTES §3).
+
+Corners (UNPREDICTABLE per the pages → UNDEF; gas rejects every one,
+so the guards are hand-encoded):
+
+| form | rule |
+|------|------|
+| loads, all sizes | `t in {13,15}` or `n == 15` |
+| stores, all sizes | `d in {13,15}`, `n == 15`, `d == n` or `d == t` |
+| word LDREX | hw2 `[11:8]` ≠ `1111` (reserved nibble) |
+| B/H loads | hw2 low nibble ≠ `1111` (reserved) |
+| B/H stores | hw2 `[11:8]` ≠ `1111`, or size nibble ∉ {`0100`, `0101`} (reserved) |
+
+`Rn == 13` (SP) is permitted everywhere — `ldrexh r2,[sp]` assembles.
+
+**IT-slot gating (the behavioural change of step 16).**  Before this
+step only the classes dispatched through `S_EXEC` (ALU / branch / hint)
+consulted the IT condition and advanced ITSTATE; LDR / STR /
+block-transfer / halt slots inside an IT block executed unconditionally
+and never advanced — a latent gap, since every IT-block test to date
+(s71b, the s1 program) placed only ALU-class instructions inside the
+block.  Step 16 makes the rule uniform (A7.3.3 / A4.2.1): every
+allocated instruction decoded inside an IT block (not the IT itself —
+IT-inside-IT is UNDEF'd by the decoder) is conditional on `IT[7:4]`; a
+false-condition slot is skipped at `S_DEC` with no effect whatsoever
+(no transfer, no writeback, no halt, no monitor tag) while ITSTATE
+still advances (`IT[2:0]==000 → IT<=0`, else `IT[4:0] <= IT[4:0] << 1`
+with `IT[7:5]` held — the spec's ITAdvance).  `CLS_ALU` is excluded
+from both the advance and the skip at `S_DEC` because those classes
+dispatch through `S_EXEC`, which advances ITSTATE unconditionally and
+gates execution on `cond_pass` — skipping an ALU slot at `S_DEC` would
+freeze the block (e.g. a failing `clrex` slot) and advancing it there
+would advance twice.  UNDEF'd encodings keep halting unconditionally
+inside IT blocks (the conditional-execution model does not cover
+them); a 16-bit UDF slot that decodes cleanly is *not* an UNDEF'd
+encoding — its page carries `if ConditionPassed()` — so a false-slot
+`udfeq` is skipped like any other halt-class slot (s75 phase 6), and a
+true-slot SVC fires (s75b, hand-encoded).  A false-slot BKPT is
+skipped as a deterministic choice (the BKPT Operation has no
+`ConditionPassed()` guard, but gas rejects BKPT inside IT blocks).
+
+**IT mask ground truth (gas 13.2 + raw disassembly).**  `itstate`
+loads as `{firstcond, mask}` from `ir[7:0]`; the mask bits shift up
+into `IT[7:4]` as the block advances, which is what flips T/E slots:
+
+| spelling | word | slots (firstcond EQ, Z=1) |
+|----------|------|---------------------------|
+| `it eq` / `it ne` | `bf08` / `bf18` | 1 slot: EQ / NE |
+| `itt eq` | `bf04` | T,T |
+| `ite eq` / `ite ne` | `bf0c` / `bf14` | T,E |
+| `itte eq` | `bf06` | T,T,E |
+| `itee eq` | `bf0e` | T,E,E |
+| `itet ne` | `bf16` | T,E,T |
+
+So `ite` is a **2-slot** block and `itte` a **3-slot** block; the mask
+alone does not determine the pattern — mask `0110` is TTE with
+firstcond EQ and TET with firstcond NE.  objdump annotates every
+canonical IT word with "@ unpredictable <IT:eq>" — a disassembler
+artifact; the gas-emitted bytes above are ground truth.
+
+Verified bytes (gas 13.2, cortex-m3):
+
+| instruction | bytes | note |
+|-------------|-------|------|
+| `ldrex r2, [r0]` | `e850 2f00` | imm8 = 0 |
+| `ldrex r5, [r0, #4]` | `e850 5f01` | imm8 = 1 → offset 4 |
+| `strex r3, r2, [r0]` | `e840 2300` | |
+| `strex r6, r1, [r0]` | `e840 1600` | |
+| `strex r10, r2, [r0, #8]` | `e840 2a02` | imm8 = 2 → offset 8 |
+| `ldrexb r1, [r0]` | `e8d0 1f4f` | size nibble `0100` |
+| `strexb r2, r1, [r0]` | `e8c0 1f42` | |
+| `ldrexh r1, [r0]` | `e8d0 1f5f` | size nibble `0101` |
+| `ldrexh r2, [sp]` | `e8dd 2f5f` | Rn = 13 |
+| `strexh r2, r1, [r0]` | `e8c0 1f52` | |
+| `strexh r3, r2, [sp]` | `e8cd 2f53` | |
+| `clrex` | `f3bf 8f2f` | step-14 row, now clears the tag |
+
+Ground truth: tb_core s74 word lifecycle — success / stale (monitor
+back Open) / address-mismatch status values, CLREX clearing the tag, a
+normal store in between leaving it intact (the following STREX hits
+and visibly restores the word), and the `cmp` flags surviving the
+whole cluster — s74b byte/halfword forms with zero-extension, a
+cross-word mismatch (status 1, no access) and a same-word
+different-byte hit — s74c..s74t the 18 hand-encoded UNDEF guards — s75
+IT-slot gating across six phases (LDR/STR slots, a skipped LDREX
+leaving the monitor Open, `itte` running two slots and skipping the
+third, a skipped PUSH leaving SP untouched, a true-slot POP, a
+false-slot UDF skipped without halting) and s75b the true-slot SVC
+halt — coverage32 block [19] round-trip / stale / CLREX on the SoC
+32-bit fetch path.
+
+Test-authoring traps: (1) the mnemonics are **`ldrexb`/`strexb`/
+`ldrexh`/`strexh`** — gas rejects `ldrexbs`/`ldrexhs` (the Armv7-A
+spellings); (2) `svceq` does not exist ("missing expression") and bare
+`svc` is rejected inside IT blocks, so the true-slot SVC image is
+hand-encoded; (3) inside an IT block every instruction must carry the
+matching condition suffix (`ldrexeq`, `strex ne`, `ldreq`, `streq`,
+`ldreqb`, `popeq`, `pusheq`, `ldmeqia` all assemble; bare
+unconditioned instructions after `it` are rejected) — and note slot 2
+of `ite eq` is the **NE** slot, so "both slots run" needs `itt eq`;
+(4) LDREX/STREX/CLREX are permitted in IT blocks — none of the seven
+pages carries a bare `InITBlock()` restriction.
+
 ### Still UNDEF in the 32-bit space (later phase-5 steps)
 
 Plain binary immediate ops other than ADDW/SUBW/ADR, the bit-field
@@ -1328,7 +1475,9 @@ decoder's `default` arm UNDEFs all of these.
   family SBFX/UBFX/BFI/BFC, the saturating ops SSAT/USAT, the
   32-bit hints / miscellaneous control group (NOP.W/YIELD/WFE/WFI/
   SEV/CSDB/DBG and CLREX/DSB/DMB/ISB/SSBB/PSSBB), the unprivileged
-  T-variant family LDRBT/LDRHT/LDRT/LDRSBT/LDRSHT/STRT/STRBT/STRHT
+  T-variant family LDRBT/LDRHT/LDRT/LDRSBT/LDRSHT/STRT/STRBT/STRHT,
+  the exclusive memory family LDREX/LDREXB/LDREXH/STREX/STREXB/STREXH/CLREX with the
+  one-tag local exclusive monitor and the uniform IT-slot gating,
   and what is still UNDEF.
 - Exception model (SVC/BKPT become real exceptions), NVIC, MPU. The
   MPU must gate the eight T-variant encodings on unprivileged access
