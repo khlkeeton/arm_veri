@@ -75,6 +75,7 @@ module tb_soc;
     wire        rom_error,  sram_error,  uart_error,  scs_error;
     wire        uart_tx_valid;
     wire [7:0]  uart_tx_data;
+    wire        scs_tick;   // consumed by the NVIC in phase 7
 
     arm_bus u_bus (
         .clk         (clk),
@@ -147,9 +148,11 @@ module tb_soc;
     );
 
     arm_scs u_scs (
-        .clk (clk), .req (scs_req), .addr (scs_addr), .we (scs_we),
+        .clk (clk), .rst_n (rst_n),
+        .req (scs_req), .addr (scs_addr), .we (scs_we),
         .wdata (scs_wdata), .strb (scs_strb),
-        .rdata (scs_rdata), .rvalid (scs_rvalid), .error (scs_error)
+        .rdata (scs_rdata), .rvalid (scs_rvalid), .error (scs_error),
+        .tick (scs_tick)
     );
 
     localparam integer ROM_WORDS  = 65536;   // 256K / 4

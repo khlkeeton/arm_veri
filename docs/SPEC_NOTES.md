@@ -124,6 +124,30 @@ Non-SCB (§B3.2, Table B3-6):
 | `0xE000E018` | SYST_CVR (current) |
 | `0xE000E01C` | SYST_CALIB (calibration, IMPDEF) |
 
+Operational facts (§B3.3.1/B3.3.3–B3.3.6), as implemented in step 19:
+
+* 24-bit clear-on-write, decrementing, wrap-on-zero counter; enabled
+  counts down from CVR, reloads RVR on the next clock edge at zero.
+* SYST_CVR: ANY write clears the counter to zero (and COUNTFLAG); it is
+  not a value write.  Reading returns the sampled counter value.
+* COUNTFLAG: set by the count transition 1→0; cleared by a software
+  read of CSR and by any write to CVR; read-only.  A CVR write never
+  pends the SysTick exception.
+* CSR bit[2] CLKSOURCE: forced to 1 when no external reference clock is
+  provided (CALIB.NOREF=1) and ignores writes; CSR reset is therefore
+  `0x00000004` (Table B3-7 note a: bit[2] per register description,
+  "all other bits reset to 0").  RVR/CVR resets are UNKNOWN in
+  Table B3-7 (this design: 0).
+* RVR=0 disables counting independently of ENABLE: the counter holds
+  zero after the wrap (no further count-to-zero transitions).
+* CALIB: NOREF[31], SKEW[30], TENMS[23:0] ("if zero, calibration value
+  not known").  This SoC: `0x80000000` (NOREF=1, SKEW=0, TENMS=0).
+* The SysTick exception *pending state* lives in the exception model
+  (ICSR PENDSTSET[26]/PENDSTCLR[25], §B3.2.4 — phase 7); the timer
+  slave only emits a count-to-zero request event (gated by TICKINT).
+* Counter does not decrement in Debug state (out of scope here; this
+  SoC's core halts are simulation end-points, not Debug state).
+
 ## 7. NVIC (§B3.4)
 
 | Address | Register |

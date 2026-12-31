@@ -15,6 +15,10 @@ of the system region stays unmapped (bus error responder).
 
 | Offset | Register | Access | Implemented in |
 |--------|----------|--------|----------------|
+| `0x010` | SYST_CSR | RW | step 19 (phase 6b) |
+| `0x014` | SYST_RVR | RW | step 19 (phase 6b) |
+| `0x018` | SYST_CVR | RW (clear-on-write) | step 19 (phase 6b) |
+| `0x01C` | SYST_CALIB | RO | step 19 (phase 6b) |
 | `0xD00` | CPUID | RO | step 18 (phase 6a) |
 
 Every other offset inside the window returns a bus error: the spec leaves
@@ -28,10 +32,42 @@ grows with the phases:
 | Substep | Registers | Spec |
 |---------|-----------|------|
 | 6a (step 18) | CPUID | §B3.2.3 |
-| 6b | SysTick: CSR/RVR/CVR/CALIB at `0xE000E010`–`0xE000E01C` | §B3.3 |
+| 6b (step 19) | SysTick: CSR/RVR/CVR/CALIB at `0xE000E010`–`0xE000E01C` | §B3.3 |
 | 6c/7 | ICTR/ACTLR, NVIC (ISER/ICER/ISPR/ICPR/IABR/IP), STIR | §B3.4 |
 | 7 | SCB: ICSR, VTOR, AIRCR, SCR, CCR, SHPR*, SHCSR, CFSR/HFSR/DFSR/MMFAR/BFAR/AFSR | §B1.5, §B3.2 |
 | — | Debug (Chapter C), PMSAv7/MPU, floating point | out of scope |
+
+### SysTick timer (§B3.3, step 19)
+
+`rtl/arm_scs.v` implements the 24-bit clear-on-write, decrementing,
+wrap-on-zero counter with the four registers of Table B3-7:
+
+| Register | Behaviour |
+|----------|-----------|
+| SYST_CSR | bit[0] ENABLE, bit[1] TICKINT writable; bit[2] CLKSOURCE **forced to 1** (this SoC provides no external reference clock — CALIB.NOREF=1 — and §B3.3.6: "When this bit is 1, the CLKSOURCE bit of the SYST_CSR register is forced to 1 and cannot be cleared to 0"); bit[16] COUNTFLAG read-only; reserved bits RAZ. Reset `0x00000004`: Table B3-7 footnote a leaves bit[2] to the register description ("If no external clock is provided, this bit reads as 1") and resets all other bits to 0. |
+| SYST_RVR | bits[23:0] reload value; bits[31:24] RAZ/WI. Reset `0` (Table B3-7 lists UNKNOWN; software must write RVR before enabling anyway, §B3.3.1 note). |
+| SYST_CVR | bits[23:0] current value; bits[31:24] RAZ/WI. **Any write clears the counter to zero** (not a value write — §B3.3.4 usage constraints), also clearing COUNTFLAG; the counter then reloads RVR on the next timer clock. Reset `0` (UNKNOWN in Table B3-7). |
+| SYST_CALIB | RO = `0x80000000`: NOREF=1 (no reference clock implemented), SKEW=0 and TENMS=0 (no 10ms calibration value — "If this field is zero, the calibration value is not known"; SKEW is the neutral choice since no value is provided to be exact or inexact). |
+
+Counter semantics: when enabled it counts down from CVR; at zero it
+reloads RVR on the next clock edge ("wrap"). COUNTFLAG is set by the
+count transition from 1 to 0 and cleared by a software read of CSR and
+by any write to CVR. RVR=0 disables counting independently of ENABLE:
+the counter reloads zero and stays there, so no further count-to-zero
+transitions occur. A write to CVR never pends the SysTick exception.
+Debug note (§B3.3.1: the counter does not decrement in Debug state):
+debug is out of scope and this SoC's core halts are simulation
+end-points, not Debug state, so the counter keeps running while halted.
+
+**tick output:** the slave emits a one-cycle `tick` pulse on each
+count-to-zero transition while TICKINT=1. The *pending state* of the
+SysTick exception belongs to the exception model (ICSR
+PENDSTSET/PENDSTCLR, §B3.2.4 — phase 7); the slave only generates the
+request event for the NVIC to latch, gated by TICKINT per §B3.3.3.
+
+Reset: `rst_n` (synchronous, active low) is shared with the core reset
+in every testbench; the SCS is the first stateful slave, so it is the
+first to need it.
 
 ### CPUID (§B3.2.3)
 
@@ -51,11 +87,17 @@ writes (no bus error) and returns the full word for any access size.
 
 ### Test coverage
 
-* `tb_bus` (check section 8): CPUID read, RO write ignored with read-back,
-  unimplemented offsets (ICSR/SysTick/NVIC/reserved/STIR/window top) and
+* `tb_bus` (check sections 8–9): CPUID read, RO write ignored with read-back;
+  unimplemented offsets (ICSR/ICTR/NVIC/reserved/STIR/window top) and
   system addresses outside the 4K window (edges included) all error.
-* `tb_core` s77: CPUID read + RO write through the core's bus path (SVC
-  halt proves the store was accepted); a load from an unimplemented SCS
-  offset halts BUSERR.
-* `sw/tests/cpuid.s`: end-to-end whole-word + per-field checks and the RO
-  behaviour, reported through the UART PASS/FAIL marker protocol.
+  Section 9 exercises SysTick cycle-accurately: reset values,
+  CSR/RVR/CVR field behaviour, the tick pulse width and TICKINT
+  gating, COUNTFLAG set/read-clear, counter decrement (two reads two
+  edges apart differ by exactly 2) and the RVR=0 hold.
+* `tb_core` s77/s78: CPUID and SysTick register access through the
+  core's bus path (SVC halt proves stores were accepted); a load from
+  an unimplemented SCS offset halts BUSERR; s78c/s78d count the slave's
+  tick pulses with TICKINT=1/=0.
+* `sw/tests/cpuid.s` and `sw/tests/systick.s`: end-to-end field and
+  behaviour checks through the UART PASS/FAIL marker protocol, with
+  bounded polling loops so every check is robust to cycle timing.

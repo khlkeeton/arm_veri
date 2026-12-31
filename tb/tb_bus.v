@@ -9,13 +9,17 @@
 // Checks:
 //   1. ROM reads return the $readmemh image (tb/data/rom_init.hex).
 //   2. ROM writes and out-of-range accesses return errors.
-//   3. SRAM word/halfword/byte writes with strobes, read-back.
-//   4. SRAM boundary and out-of-range behaviour.
-//   5. UART character emission via tx_valid/tx_data and register reads.
-//   6. Unmapped regions error (RAM/device/system outside the SCS window).
-//   7. SCS window (phase 6a): CPUID read + RO write; every unimplemented
+//   3. SRAM word write/read-back.
+//   4. SRAM byte/halfword writes with strobes, read-back.
+//   5. SRAM boundary and out-of-range behaviour.
+//   6. UART character emission via tx_valid/tx_data and register reads.
+//   7. Unmapped regions error (RAM/device/system outside the SCS window).
+//   8. SCS window (phase 6a): CPUID read + RO write; every unimplemented
 //      offset (and every system address outside the 4K window) errors.
-//   8. rvalid is asserted for exactly one cycle per request.
+//   9. SysTick (phase 6b): reset values, CSR/RVR/CVR/CALIB field and
+//      clear-on-write behaviour, counter decrement/wrap, COUNTFLAG
+//      set/read-clear, tick pulse and TICKINT gating, RVR=0 hold.
+//  10. rvalid is asserted for exactly one cycle per request.
 // =============================================================================
 `timescale 1ns / 1ps
 `default_nettype none
@@ -24,6 +28,9 @@ module tb_bus;
 
     reg clk = 1'b0;
     always #5 clk = ~clk;
+
+    // SCS reset (tb_core/tb_soc share it with the core reset).
+    reg rst_n = 1'b0;
 
     // ---- master signals ----
     reg         m_req;
@@ -46,6 +53,7 @@ module tb_bus;
     wire        rom_error, sram_error, uart_error, scs_error;
     wire        uart_tx_valid;
     wire [7:0]  uart_tx_data;
+    wire        scs_tick;
 
     arm_bus u_bus (
         .clk        (clk),
@@ -136,6 +144,7 @@ module tb_bus;
 
     arm_scs u_scs (
         .clk    (clk),
+        .rst_n  (rst_n),
         .req    (scs_req),
         .addr   (scs_addr),
         .we     (scs_we),
@@ -143,13 +152,16 @@ module tb_bus;
         .strb   (scs_strb),
         .rdata  (scs_rdata),
         .rvalid (scs_rvalid),
-        .error  (scs_error)
+        .error  (scs_error),
+        .tick   (scs_tick)
     );
 
     // ---- bookkeeping ----
     integer errors = 0;
     integer checks = 0;
     reg     done   = 1'b0;
+    reg [31:0] v1, v2;
+    reg        err_t;
 
     task fail(input [8*40-1:0] msg);
         begin
@@ -239,8 +251,10 @@ module tb_bus;
         m_wdata = 32'd0;
         m_strb  = 4'b0000;
 
-        // wait a few cycles with the bus idle
+        // Hold the SCS in reset for a few idle cycles, then release it.
+        rst_n = 1'b0;
         repeat (4) @(negedge clk);
+        rst_n = 1'b1;
 
         // --- 1. ROM reads (vector-table-like image) ---
         check_read(32'h00000000, 32'h20001000, 1'b0, "rom word0 (initial SP)");
@@ -320,12 +334,12 @@ module tb_bus;
         // UNPREDICTABLE per spec; a bus error is this SoC's deterministic
         // choice until the phase that implements the register.
         check_read(32'hE000E000, 32'h00000000, 1'b1, "scs ICSR offset (phase 7)");
-        check_read(32'hE000E010, 32'h00000000, 1'b1, "scs SysTick offset (phase 6b)");
+        check_read(32'hE000E004, 32'h00000000, 1'b1, "scs ICTR offset (phase 7)");
         check_read(32'hE000E100, 32'h00000000, 1'b1, "scs NVIC offset");
         check_read(32'hE000ED04, 32'h00000000, 1'b1, "scs reserved offset");
         check_read(32'hE000EF00, 32'h00000000, 1'b1, "scs STIR offset");
         check_read(32'hE000EFFF, 32'h00000000, 1'b1, "scs window top");
-        check_write(32'hE000E010, 32'h12345678, 4'hF, 1'b1,
+        check_write(32'hE000E020, 32'h12345678, 4'hF, 1'b1,
                     "scs unimplemented write errors");
         // System addresses outside the 4K SCS window still error.
         check_read(32'hE0000000, 32'h00000000, 1'b1, "system region base");
@@ -333,7 +347,91 @@ module tb_bus;
         check_read(32'hE000F000, 32'h00000000, 1'b1, "just above SCS window");
         check_read(32'hF0000000, 32'h00000000, 1'b1, "system region top");
 
-        // --- 9. rvalid single-cycle timing ---
+        // --- 9. SysTick (0xE000E010-0xE000E01C, phase 6b) ---
+        // Reset state: CSR = 0x00000004 (CLKSOURCE forced to 1 because no
+        // external reference clock exists — Table B3-7 note a), RVR/CVR
+        // = 0 (the spec's UNKNOWN, chosen as 0), CALIB = NOREF=1.
+        check_read(32'hE000E010, 32'h00000004, 1'b0, "systick csr reset");
+        check_read(32'hE000E014, 32'h00000000, 1'b0, "systick rvr reset");
+        check_read(32'hE000E018, 32'h00000000, 1'b0, "systick cvr reset");
+        check_read(32'hE000E01C, 32'h80000000, 1'b0, "systick calib (noref=1)");
+        // CSR: ENABLE/TICKINT writable; CLKSOURCE reads 1 and ignores
+        // writes; reserved bits read zero; COUNTFLAG is not writable.
+        check_write(32'hE000E010, 32'h00000007, 4'hF, 1'b0, "systick csr write 7");
+        check_read (32'hE000E010, 32'h00000007, 1'b0, "systick csr readback 7");
+        check_write(32'hE000E010, 32'hFFFFFFFF, 4'hF, 1'b0, "systick csr write all-ones");
+        check_read (32'hE000E010, 32'h00000007, 1'b0, "systick csr reserved RAZ, clksource forced");
+        check_write(32'hE000E010, 32'h00000000, 4'hF, 1'b0, "systick csr write 0 (disable)");
+        check_read (32'hE000E010, 32'h00000004, 1'b0, "systick csr clksource cannot clear");
+        // RVR: bits[31:24] RAZ/WI.
+        check_write(32'hE000E014, 32'h12345678, 4'hF, 1'b0, "systick rvr write");
+        check_read (32'hE000E014, 32'h00345678, 1'b0, "systick rvr readback (top byte RAZ)");
+        // CVR: ANY write clears the counter to zero (not a value write).
+        check_write(32'hE000E018, 32'hDEADBEEF, 4'hF, 1'b0, "systick cvr write (clears)");
+        check_read (32'hE000E018, 32'h00000000, 1'b0, "systick cvr reads zero after write");
+
+        // -- 9a. tick pulse + COUNTFLAG set/read-clear (RVR=7: the first
+        //    count-to-zero edge is 8 posedges after the enable commit and
+        //    repeats every 8 edges; both CSR reads land inside one period).
+        check_write(32'hE000E014, 32'h00000007, 4'hF, 1'b0, "systick rvr=7 (tick seq)");
+        check_write(32'hE000E018, 32'h00000000, 4'hF, 1'b0, "systick cvr clear (tick seq)");
+        check_write(32'hE000E010, 32'h00000007, 4'hF, 1'b0, "systick enable+tickint (tick seq)");
+        repeat (8) @(negedge clk);
+        checks = checks + 1;
+        if (scs_tick !== 1'b1)
+            fail("systick: tick pulse missing on count-to-zero edge");
+        @(negedge clk);
+        checks = checks + 1;
+        if (scs_tick !== 1'b0)
+            fail("systick: tick pulse not one cycle wide");
+        check_read(32'hE000E010, 32'h00010007, 1'b0, "systick countflag set");
+        check_read(32'hE000E010, 32'h00000007, 1'b0, "systick countflag read-clear");
+
+        // -- 9b. counter decrements: two CVR reads two edges apart must
+        //    differ by exactly 2 with no wrap in between (RVR=15).
+        check_write(32'hE000E010, 32'h00000000, 4'hF, 1'b0, "systick disable (dec seq)");
+        check_write(32'hE000E014, 32'h0000000F, 4'hF, 1'b0, "systick rvr=15 (dec seq)");
+        check_write(32'hE000E018, 32'h00000000, 4'hF, 1'b0, "systick cvr clear (dec seq)");
+        check_write(32'hE000E010, 32'h00000005, 4'hF, 1'b0, "systick enable (dec seq)");
+        repeat (17) @(negedge clk);
+        bus_read(32'hE000E018, v1, err_t);
+        bus_read(32'hE000E018, v2, err_t);
+        checks = checks + 2;
+        if (err_t !== 1'b0)
+            fail("systick dec: read error");
+        if (v1 > 32'h0F || (v1 - v2) !== 32'd2) begin
+            errors = errors + 1;
+            $display("BUS TB FAIL: systick dec: v1=%h v2=%h (expected delta 2, v1<=f)",
+                     v1, v2);
+        end
+
+        // -- 9c. TICKINT=0: count-to-zero must not pulse tick.
+        check_write(32'hE000E010, 32'h00000000, 4'hF, 1'b0, "systick disable (gate seq)");
+        check_write(32'hE000E018, 32'h00000000, 4'hF, 1'b0, "systick cvr clear (gate seq)");
+        check_write(32'hE000E010, 32'h00000005, 4'hF, 1'b0, "systick enable, tickint=0 (gate seq)");
+        begin : gate_watch
+            integer g;
+            for (g = 0; g < 30; g = g + 1) begin
+                @(negedge clk);
+                if (scs_tick !== 1'b0) begin
+                    fail("systick: tick pulsed with TICKINT=0");
+                    g = 30;
+                end
+            end
+        end
+        checks = checks + 1;
+
+        // -- 9d. RVR=0: the counter holds zero — no wrap transitions at
+        //    all, so COUNTFLAG never re-sets.
+        check_write(32'hE000E010, 32'h00000000, 4'hF, 1'b0, "systick disable (rvr0 seq)");
+        check_write(32'hE000E014, 32'h00000000, 4'hF, 1'b0, "systick rvr=0");
+        check_write(32'hE000E018, 32'h00000000, 4'hF, 1'b0, "systick cvr clear (rvr0 seq)");
+        check_write(32'hE000E010, 32'h00000005, 4'hF, 1'b0, "systick enable (rvr0 seq)");
+        repeat (10) @(negedge clk);
+        check_read(32'hE000E018, 32'h00000000, 1'b0, "systick rvr=0 holds cvr zero");
+        check_read(32'hE000E010, 32'h00000005, 1'b0, "systick rvr=0 never sets countflag");
+
+        // --- 10. rvalid single-cycle timing ---
         @(negedge clk);
         m_req = 1'b1; m_addr = 32'h20000000; m_we = 1'b0; m_strb = 4'b0000;
         @(negedge clk);

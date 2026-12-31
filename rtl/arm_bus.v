@@ -10,9 +10,10 @@
 //   0x20000000-0x3FFFFFFF  SRAM        -> arm_sram
 //   0x40000000-0x5FFFFFFF  Peripheral  -> arm_uart at 0x40000000-0x40000007
 //   0xE0000000-0xFFFFFFFF  System      -> arm_scs at 0xE000E000-0xE000EFFF
-//                                         (SCS; phase 6a implements CPUID —
-//                                         other SCS offsets error inside the
-//                                         slave, and the rest of the system
+//                                         (SCS; CPUID + SysTick implemented
+//                                         in phases 6a/6b — other SCS
+//                                         offsets error inside the slave,
+//                                         and the rest of the system
 //                                         region stays unmapped)
 //
 // Anything else (including implemented regions beyond their device size,

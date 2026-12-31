@@ -106,6 +106,10 @@
 //                (0xE000ED00) reads as the implementation ID 0x410F1232,
 //                RO writes are accepted but ignored, and a load from an
 //                unimplemented SCS offset halts BUSERR.
+//   Scenario 78: Phase 6b — SysTick through the bus: reset values and
+//                CSR/RVR/CVR/CALIB field behaviour, counter decrement,
+//                and the tick pulse gated by TICKINT for the phase-7
+//                NVIC.
 //
 // The m_req bus-master protocol (single-cycle request pulses, no rvalid
 // without a request) is monitored continuously.
@@ -164,6 +168,7 @@ module tb_core;
     wire        rom_error,  sram_error,  uart_error,  scs_error;
     wire        uart_tx_valid;
     wire [7:0]  uart_tx_data;
+    wire        scs_tick;
 
     arm_bus u_bus (
         .clk         (clk),
@@ -238,10 +243,20 @@ module tb_core;
     );
 
     arm_scs u_scs (
-        .clk (clk), .req (scs_req), .addr (scs_addr), .we (scs_we),
+        .clk (clk), .rst_n (rst_n),
+        .req (scs_req), .addr (scs_addr), .we (scs_we),
         .wdata (scs_wdata), .strb (scs_strb),
-        .rdata (scs_rdata), .rvalid (scs_rvalid), .error (scs_error)
+        .rdata (scs_rdata), .rvalid (scs_rvalid), .error (scs_error),
+        .tick (scs_tick)
     );
+
+    // Count the SysTick tick pulses (phase 7 NVIC consumes this event);
+    // scenarios measure deltas so leftover state between runs is ignored.
+    reg [31:0] tick_count = 0;
+    reg [31:0] tick0;
+    always @(negedge clk)
+        if (scs_tick === 1'b1)
+            tick_count <= tick_count + 32'd1;
 
     wire _unused = &{1'b0, uart_tx_valid, uart_tx_data, dbg_state,
                      rom_we, sram_we, uart_we, rom_strb, sram_strb,
@@ -3119,8 +3134,8 @@ module tb_core;
             //      into it (RO: the store is accepted with no bus error
             //      and ignored), reloads into r4 and SVC-halts — so the
             //      halt cause alone proves the store path was clean.
-            //      s77b loads from an unimplemented SCS offset (SysTick
-            //      CSR, phase 6b) and must halt BUSERR.  Encodings from
+            //      s77b loads from an unimplemented SCS offset (ICSR,
+            //      phase 7) and must halt BUSERR.  Encodings from
             //      gas (cortex-m3); vectors via mem[0]/mem[1] as s75b.
             clear_rom_head;
             u_rom.mem[0] = 32'h2000_1000;   // initial MSP
@@ -3146,7 +3161,7 @@ module tb_core;
             clear_rom_head;
             u_rom.mem[0] = 32'h2000_1000;   // initial MSP
             u_rom.mem[1] = 32'h0000_0009;   // reset vector -> 0x08 | 1
-            poke_hw(32'h08, 16'hF24E); poke_hw(32'h0A, 16'h0510); // movw r5,#0xE010
+            poke_hw(32'h08, 16'hF24E); poke_hw(32'h0A, 16'h0500); // movw r5,#0xE000
             poke_hw(32'h0C, 16'hF2CE); poke_hw(32'h0E, 16'h0500); // movt r5,#0xE000
             poke_hw(32'h10, 16'h682E);             // ldr r6,[r5] -> error
             poke_hw(32'h12, 16'hDF00);             // svc 0 (unreachable)
@@ -3155,6 +3170,141 @@ module tb_core;
             check(ok, "s77b: no halt within cycle cap");
             if (ok)
                 check(halt_cause === HALT_BUSERR, "s77b: halt cause != BUSERR");
+
+            // s78: phase 6b — SysTick registers through the bus.  s78a
+            //      reads the reset state (CSR=0x4 with CLKSOURCE forced,
+            //      RVR/CVR=0, CALIB=0x80000000) and the CSR control bits
+            //      (writable bits read back, reserved RAZ, CLKSOURCE
+            //      cannot clear).  s78b enables the counter with RVR=0x3F
+            //      and proves it decrements: two CVR reads separated by
+            //      two edges must satisfy v2 < v1, decided in-program and
+            //      reported through r8.  s78c/s78d run the counter with
+            //      TICKINT=1/=0 and check the one-cycle tick pulse the
+            //      slave emits for the phase-7 NVIC (delta of the tb-side
+            //      pulse counter across the run).  Encodings gas-verified
+            //      (cortex-m3); vectors via mem[0]/mem[1].
+            clear_rom_head;
+            u_rom.mem[0] = 32'h2000_1000;   // initial MSP
+            u_rom.mem[1] = 32'h0000_0009;   // reset vector -> 0x08 | 1
+            poke_hw(32'h08, 16'hF24E); poke_hw(32'h0A, 16'h0010); // movw r0,#0xE010
+            poke_hw(32'h0C, 16'hF2CE); poke_hw(32'h0E, 16'h0000); // movt r0,#0xE000
+            poke_hw(32'h10, 16'h6801);             // ldr r1,[r0]  CSR
+            poke_hw(32'h12, 16'h6842);             // ldr r2,[r0,#4] RVR
+            poke_hw(32'h14, 16'h6883);             // ldr r3,[r0,#8] CVR
+            poke_hw(32'h16, 16'h68C4);             // ldr r4,[r0,#12] CALIB
+            poke_hw(32'h18, 16'h2507);             // movs r5,#7
+            poke_hw(32'h1A, 16'h6005);             // str r5,[r0]  CSR=7
+            poke_hw(32'h1C, 16'h6806);             // ldr r6,[r0] -> 7
+            poke_hw(32'h1E, 16'hF64F); poke_hw(32'h20, 16'h75FF); // movw r5,#0xFFFF
+            poke_hw(32'h22, 16'hF6CF); poke_hw(32'h24, 16'h75FF); // movt r5,#0xFFFF
+            poke_hw(32'h26, 16'h6005);             // str r5,[r0]  CSR=all-ones
+            poke_hw(32'h28, 16'h6807);             // ldr r7,[r0] -> 7
+            poke_hw(32'h2A, 16'hDF00);             // svc 0
+            do_reset;
+            run_to_halt(300, ok);
+            check(ok, "s78a: no halt within cycle cap");
+            if (ok) begin
+                check(halt_cause === HALT_SVC, "s78a: halt cause != SVC");
+                chk_reg( 1, 32'h0000_0004, "s78a");  // CSR reset (clksource forced)
+                chk_reg( 2, 32'h0000_0000, "s78a");  // RVR reset
+                chk_reg( 3, 32'h0000_0000, "s78a");  // CVR reset
+                chk_reg( 4, 32'h8000_0000, "s78a");  // CALIB (noref=1)
+                chk_reg( 6, 32'h0000_0007, "s78a");  // CSR write 7 reads back
+                chk_reg( 7, 32'h0000_0007, "s78a");  // CSR write all-ones -> 7
+            end
+
+            clear_rom_head;
+            u_rom.mem[0] = 32'h2000_1000;   // initial MSP
+            u_rom.mem[1] = 32'h0000_0009;   // reset vector -> 0x08 | 1
+            poke_hw(32'h08, 16'hF24E); poke_hw(32'h0A, 16'h0010); // movw r0,#0xE010
+            poke_hw(32'h0C, 16'hF2CE); poke_hw(32'h0E, 16'h0000); // movt r0,#0xE000
+            poke_hw(32'h10, 16'h213F);             // movs r1,#0x3F (RVR)
+            poke_hw(32'h12, 16'h6041);             // str r1,[r0,#4]
+            poke_hw(32'h14, 16'h22AB);             // movs r2,#0xAB (CVR clear)
+            poke_hw(32'h16, 16'h6082);             // str r2,[r0,#8]
+            poke_hw(32'h18, 16'h2305);             // movs r3,#5 (ENABLE)
+            poke_hw(32'h1A, 16'h6003);             // str r3,[r0]
+            poke_hw(32'h1C, 16'hF05F); poke_hw(32'h1E, 16'h0800); // movs.w r8,#0
+            poke_hw(32'h20, 16'h6884);             // ldr r4,[r0,#8] v1
+            poke_hw(32'h22, 16'h6885);             // ldr r5,[r0,#8] v2
+            poke_hw(32'h24, 16'h42A5);             // cmp r5,r4
+            poke_hw(32'h26, 16'hD201);             // bcs bad (v2 >= v1)
+            poke_hw(32'h28, 16'hF05F); poke_hw(32'h2A, 16'h0801); // movs.w r8,#1
+            poke_hw(32'h2C, 16'hDF00);             // svc 0 (bad)
+            do_reset;
+            run_to_halt(300, ok);
+            check(ok, "s78b: no halt within cycle cap");
+            if (ok) begin
+                check(halt_cause === HALT_SVC, "s78b: halt cause != SVC");
+                chk_reg( 8, 32'h0000_0001, "s78b");  // counter decremented
+            end
+
+            // s78c/s78d: tick pulses with TICKINT=1 / =0.  RVR=3 makes
+            // the counter wrap every 5 edges once enabled; 24 nops span
+            // far more than one wrap period.
+            clear_rom_head;
+            u_rom.mem[0] = 32'h2000_1000;   // initial MSP
+            u_rom.mem[1] = 32'h0000_0009;   // reset vector -> 0x08 | 1
+            poke_hw(32'h08, 16'hF24E); poke_hw(32'h0A, 16'h0010); // movw r0,#0xE010
+            poke_hw(32'h0C, 16'hF2CE); poke_hw(32'h0E, 16'h0000); // movt r0,#0xE000
+            poke_hw(32'h10, 16'h2103);             // movs r1,#3 (RVR)
+            poke_hw(32'h12, 16'h6041);             // str r1,[r0,#4]
+            poke_hw(32'h14, 16'h2201);             // movs r2,#1 (CVR clear)
+            poke_hw(32'h16, 16'h6082);             // str r2,[r0,#8]
+            poke_hw(32'h18, 16'h2307);             // movs r3,#7 (ENABLE|TICKINT)
+            poke_hw(32'h1A, 16'h6003);             // str r3,[r0]
+            poke_hw(32'h1C, 16'hBF00); poke_hw(32'h1E, 16'hBF00); // nops
+            poke_hw(32'h20, 16'hBF00); poke_hw(32'h22, 16'hBF00);
+            poke_hw(32'h24, 16'hBF00); poke_hw(32'h26, 16'hBF00);
+            poke_hw(32'h28, 16'hBF00); poke_hw(32'h2A, 16'hBF00);
+            poke_hw(32'h2C, 16'hBF00); poke_hw(32'h2E, 16'hBF00);
+            poke_hw(32'h30, 16'hBF00); poke_hw(32'h32, 16'hBF00);
+            poke_hw(32'h34, 16'hBF00); poke_hw(32'h36, 16'hBF00);
+            poke_hw(32'h38, 16'hBF00); poke_hw(32'h3A, 16'hBF00);
+            poke_hw(32'h3C, 16'hBF00); poke_hw(32'h3E, 16'hBF00);
+            poke_hw(32'h40, 16'hBF00); poke_hw(32'h42, 16'hBF00);
+            poke_hw(32'h44, 16'hBF00); poke_hw(32'h46, 16'hBF00);
+            poke_hw(32'h48, 16'hDF00);             // svc 0
+            do_reset;
+            tick0 = tick_count;
+            run_to_halt(300, ok);
+            check(ok, "s78c: no halt within cycle cap");
+            if (ok) begin
+                check(halt_cause === HALT_SVC, "s78c: halt cause != SVC");
+                check((tick_count - tick0) >= 32'd1, "s78c: no tick pulses with TICKINT=1");
+            end
+
+            clear_rom_head;
+            u_rom.mem[0] = 32'h2000_1000;   // initial MSP
+            u_rom.mem[1] = 32'h0000_0009;   // reset vector -> 0x08 | 1
+            poke_hw(32'h08, 16'hF24E); poke_hw(32'h0A, 16'h0010); // movw r0,#0xE010
+            poke_hw(32'h0C, 16'hF2CE); poke_hw(32'h0E, 16'h0000); // movt r0,#0xE000
+            poke_hw(32'h10, 16'h2103);             // movs r1,#3 (RVR)
+            poke_hw(32'h12, 16'h6041);             // str r1,[r0,#4]
+            poke_hw(32'h14, 16'h2201);             // movs r2,#1 (CVR clear)
+            poke_hw(32'h16, 16'h6082);             // str r2,[r0,#8]
+            poke_hw(32'h18, 16'h2305);             // movs r3,#5 (ENABLE only)
+            poke_hw(32'h1A, 16'h6003);             // str r3,[r0]
+            poke_hw(32'h1C, 16'hBF00); poke_hw(32'h1E, 16'hBF00); // nops
+            poke_hw(32'h20, 16'hBF00); poke_hw(32'h22, 16'hBF00);
+            poke_hw(32'h24, 16'hBF00); poke_hw(32'h26, 16'hBF00);
+            poke_hw(32'h28, 16'hBF00); poke_hw(32'h2A, 16'hBF00);
+            poke_hw(32'h2C, 16'hBF00); poke_hw(32'h2E, 16'hBF00);
+            poke_hw(32'h30, 16'hBF00); poke_hw(32'h32, 16'hBF00);
+            poke_hw(32'h34, 16'hBF00); poke_hw(32'h36, 16'hBF00);
+            poke_hw(32'h38, 16'hBF00); poke_hw(32'h3A, 16'hBF00);
+            poke_hw(32'h3C, 16'hBF00); poke_hw(32'h3E, 16'hBF00);
+            poke_hw(32'h40, 16'hBF00); poke_hw(32'h42, 16'hBF00);
+            poke_hw(32'h44, 16'hBF00); poke_hw(32'h46, 16'hBF00);
+            poke_hw(32'h48, 16'hDF00);             // svc 0
+            do_reset;
+            tick0 = tick_count;
+            run_to_halt(300, ok);
+            check(ok, "s78d: no halt within cycle cap");
+            if (ok) begin
+                check(halt_cause === HALT_SVC, "s78d: halt cause != SVC");
+                check((tick_count - tick0) === 32'd0, "s78d: tick pulsed with TICKINT=0");
+            end
         end
     endtask
 

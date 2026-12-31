@@ -22,3 +22,4 @@ S|ctrl_flow|sw/tests/ctrl_flow.s|
 S|coverage16|sw/tests/coverage16.s|
 S|coverage32|sw/tests/coverage32.s|
 S|cpuid|sw/tests/cpuid.s|
+S|systick|sw/tests/systick.s|
