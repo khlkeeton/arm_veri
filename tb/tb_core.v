@@ -73,6 +73,13 @@
 //                the sticky Q set on saturation and cleared when nothing
 //                saturates) plus the UNDEF guards (d/n corners and the
 //                hand-encoded ASR #0 redirect-to-SSAT16/USAT16 corner).
+//   Scenarios 71..72: Phase 5 step 14 — 32-bit hints and miscellaneous
+//                control (NOP/YIELD/WFE/WFI/SEV/CSDB/DBG and
+//                CLREX/DSB/DMB/ISB/SSBB/PSSBB all execute as NOPs in this
+//                model, registers/flags/Q untouched, allowed inside IT
+//                blocks) plus the UNDEF guards (the 32-bit CPS row,
+//                reserved opc values, MSR/MRS/UDF/unallocated ops, and
+//                ISB/CSDB/SSBB/PSSBB/T3-branch inside an IT block).
 //
 // The m_req bus-master protocol (single-cycle request pulses, no rvalid
 // without a request) is monitored continuously.
@@ -2597,6 +2604,116 @@ module tb_core;
                          16'h0000, 16'h0000, 16'h0000, 2, HALT_UNDEF);
             run_hw_image("s70j usat asr#0", 16'hF3A5, 16'h0707,
                          16'h0000, 16'h0000, 16'h0000, 2, HALT_UNDEF);
+
+            // s71: the 32-bit hints and miscellaneous control group
+            //      (step 14).  Every member executes as a NOP in this model
+            //      (no event register, power management or observable
+            //      barrier ordering — same convention as the 16-bit hints),
+            //      so registers, flags and the sticky Q must survive
+            //      untouched.  Q is set first by a saturating SSAT; cmp
+            //      r0,r12 leaves N=0 Z=0 C=1 V=0.  The don't-care corners
+            //      (ir2[11]=1, ir2[13]=1, ir2[11:8]=0000) are hand-encoded
+            //      and permitted by the A5-143 / DMB-page diagrams.
+            clear_sram;
+            clear_rom_head;
+            u_rom.mem[0] = 32'h2000_1000;   // initial MSP
+            u_rom.mem[1] = 32'h0000_0009;   // reset vector -> 0x08 | 1
+            poke_hw(32'h08, 16'h2005);             // movs r0, #5
+            poke_hw(32'h0A, 16'hF05F); poke_hw(32'h0C, 16'h0C03); // movs r12,#3
+            poke_hw(32'h0E, 16'h4560);             // cmp r0, r12
+            poke_hw(32'h10, 16'hF647); poke_hw(32'h12, 16'h73FF); // movw r3,#0x7FFF
+            poke_hw(32'h14, 16'hF6C7); poke_hw(32'h16, 16'h73FF); // movt r3,#0x7FFF
+            poke_hw(32'h18, 16'hF303); poke_hw(32'h1A, 16'h0507); // ssat r5,#8,r3 -> Q=1
+            poke_hw(32'h1C, 16'hF3AF); poke_hw(32'h1E, 16'h8000); // nop.w
+            poke_hw(32'h20, 16'hF3AF); poke_hw(32'h22, 16'h8001); // yield.w
+            poke_hw(32'h24, 16'hF3AF); poke_hw(32'h26, 16'h8002); // wfe.w
+            poke_hw(32'h28, 16'hF3AF); poke_hw(32'h2A, 16'h8003); // wfi.w
+            poke_hw(32'h2C, 16'hF3AF); poke_hw(32'h2E, 16'h8004); // sev.w
+            poke_hw(32'h30, 16'hF3AF); poke_hw(32'h32, 16'h8014); // csdb
+            poke_hw(32'h34, 16'hF3AF); poke_hw(32'h36, 16'h80F3); // dbg #3
+            poke_hw(32'h38, 16'hF3AF); poke_hw(32'h3A, 16'h8005); // unallocated hint
+            poke_hw(32'h3C, 16'hF3AF); poke_hw(32'h3E, 16'h8800); // hint, ir2[11]=1
+            poke_hw(32'h40, 16'hF3AF); poke_hw(32'h42, 16'hA000); // hint, ir2[13]=1
+            poke_hw(32'h44, 16'hF3BF); poke_hw(32'h46, 16'h8F2F); // clrex
+            poke_hw(32'h48, 16'hF3BF); poke_hw(32'h4A, 16'h8F4F); // dsb
+            poke_hw(32'h4C, 16'hF3BF); poke_hw(32'h4E, 16'h8F41); // dsb #1 (reserved opt)
+            poke_hw(32'h50, 16'hF3BF); poke_hw(32'h52, 16'h8F5F); // dmb
+            poke_hw(32'h54, 16'hF3BF); poke_hw(32'h56, 16'h8F6F); // isb
+            poke_hw(32'h58, 16'hF3BF); poke_hw(32'h5A, 16'h8F40); // ssbb
+            poke_hw(32'h5C, 16'hF3BF); poke_hw(32'h5E, 16'h8F44); // pssbb
+            poke_hw(32'h60, 16'hF3BF); poke_hw(32'h62, 16'h802F); // clrex, ir2[11:8]=0
+            poke_hw(32'h64, 16'hF3BF); poke_hw(32'h66, 16'hA02F); // clrex, ir2[13]=1
+            poke_hw(32'h68, 16'hDF00);             // svc 0
+            do_reset;
+            run_to_halt(500, ok);
+            check(ok, "s71: no halt within cycle cap");
+            if (ok) begin
+                check(halt_cause === HALT_SVC, "s71: halt cause != SVC");
+                chk_reg( 0, 32'h0000_0005, "s71");
+                chk_reg( 3, 32'h7FFF_7FFF, "s71");  // movw+movt #0x7FFF halves
+                chk_reg( 5, 32'h0000_007F, "s71");  // ssat saturated to 127
+                chk_reg(12, 32'h0000_0003, "s71");
+                check(u_core.n_flag === 1'b0, "s71 N unchanged");
+                check(u_core.z_flag === 1'b0, "s71 Z unchanged");
+                check(u_core.c_flag === 1'b1, "s71 C unchanged");
+                check(u_core.v_flag === 1'b0, "s71 V unchanged");
+                check(u_core.q_flag === 1'b1, "s71 Q unchanged");
+            end
+
+            // s71b: hints and unrestricted misc control inside an IT block
+            //       execute (or are skipped) without UNDEF; r1=7 proves the
+            //       stream continued past the block.  Slot 1 (EQ, true)
+            //       takes nop.w; slot 2 (NE, false) takes clrex — a decode
+            //       UNDEF would fire even in a false slot, so both prove
+            //       the encodings are allocated.
+            clear_rom_head;
+            u_rom.mem[0] = 32'h2000_1000;   // initial MSP
+            u_rom.mem[1] = 32'h0000_0009;   // reset vector -> 0x08 | 1
+            poke_hw(32'h08, 16'h2000);             // movs r0, #0 (Z=1)
+            poke_hw(32'h0A, 16'hBF0C);             // ite eq (2 slots)
+            poke_hw(32'h0C, 16'hF3AF); poke_hw(32'h0E, 16'h8000); // nop.w (slot 1)
+            poke_hw(32'h10, 16'hF3BF); poke_hw(32'h12, 16'h8F2F); // clrex (slot 2)
+            poke_hw(32'h14, 16'h2107);             // movs r1, #7 (after block)
+            poke_hw(32'h16, 16'hDF00);             // svc 0
+            do_reset;
+            run_to_halt(300, ok);
+            check(ok, "s71b: no halt within cycle cap");
+            if (ok) begin
+                check(halt_cause === HALT_SVC, "s71b: halt cause != SVC");
+                chk_reg( 1, 32'h0000_0007, "s71b");
+            end
+
+            // s72: step-14 UNDEF guards, hand-encoded.  The 32-bit CPS row
+            //      (hw2[10:8] != 000), reserved misc opc values, the MSR /
+            //      MRS / UDF / unallocated ops of the op1=0x0 space, and
+            //      the IT-block restrictions (ISB, CSDB, SSBB, PSSBB and
+            //      the T3 branch — bare InITBlock(), unlike T4).
+            run_hw_image("s72a cps row op1 001", 16'hF3AF, 16'h8100,
+                         16'h0000, 16'h0000, 16'h0000, 2, HALT_UNDEF);
+            run_hw_image("s72b cps row 8Fx0",    16'hF3AF, 16'h8F00,
+                         16'h0000, 16'h0000, 16'h0000, 2, HALT_UNDEF);
+            run_hw_image("s72c misc opc 0011",   16'hF3BF, 16'h8F3F,
+                         16'h0000, 16'h0000, 16'h0000, 2, HALT_UNDEF);
+            run_hw_image("s72d misc opc 0000",   16'hF3BF, 16'h8F00,
+                         16'h0000, 16'h0000, 16'h0000, 2, HALT_UNDEF);
+            run_hw_image("s72e udf 32-bit",      16'hF7F0, 16'hA0AF,
+                         16'h0000, 16'h0000, 16'h0000, 2, HALT_UNDEF);
+            run_hw_image("s72f mrs op 0111110",  16'hF3EF, 16'h8000,
+                         16'h0000, 16'h0000, 16'h0000, 2, HALT_UNDEF);
+            run_hw_image("s72g msr op 0111000",  16'hF380, 16'h8000,
+                         16'h0000, 16'h0000, 16'h0000, 2, HALT_UNDEF);
+            run_hw_image("s72h unalloc op 0111100", 16'hF3C0, 16'h8000,
+                         16'h0000, 16'h0000, 16'h0000, 2, HALT_UNDEF);
+            run_hw_image("s72i T3 branch in it", 16'h2001, 16'h2801,
+                         16'hBF0C, 16'hF000, 16'h8000, 5, HALT_UNDEF);
+            run_hw_image("s72j csdb in it",      16'h2000, 16'hBF08,
+                         16'hF3AF, 16'h8014, 16'h0000, 4, HALT_UNDEF);
+            run_hw_image("s72k isb in it",       16'h2000, 16'hBF08,
+                         16'hF3BF, 16'h8F6F, 16'h0000, 4, HALT_UNDEF);
+            run_hw_image("s72l ssbb in it",      16'h2000, 16'hBF08,
+                         16'hF3BF, 16'h8F40, 16'h0000, 4, HALT_UNDEF);
+            run_hw_image("s72m pssbb in it",     16'h2000, 16'hBF08,
+                         16'hF3BF, 16'h8F44, 16'h0000, 4, HALT_UNDEF);
         end
     endtask
 

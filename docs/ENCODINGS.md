@@ -1162,14 +1162,88 @@ huge unsigned value. The SatQ functions use a sign-bit-flip offset
 trick (`(x ^ 32'h8000_0000) >= (min ^ 32'h8000_0000)`) to keep the
 comparisons unsigned-safe.
 
+### 32-bit hints and miscellaneous control — Tables A5-14/A5-15  (phase 5 step 14)
+
+The "branches and miscellaneous control" group (Table A5-13) is
+`ir[15:11]==11110 && ir2[15]==1`. Inside it `ir2[12]` picks T4
+(B/BL `.W`, op1 = `0x1`/`1x1`); `ir2[12]==0 && ir2[14]==0` is the T3
+branch plus the op1 = `0x0` control space; `ir2[12]==0 && ir2[14]==1`
+(op1 = `1x0`) is unallocated → UNDEF. `ir2[13]` (J1) is a **free bit**
+for both the T3 branch and the whole control space — a T3 with J1=1 is
+legal, so the dispatch must never gate on it.
+
+In the control space `ir[9:7]==111` (cond 111x — the B page's
+"Related encodings" redirect) and `op = ir[10:4]` selects:
+`0111010` hints, `0111011` misc control, `011100x` MSR, `011111x` MRS
+(phase 8), `1111111` UDF, anything else UNDEF. T3 branches keep their
+bare `InITBlock()` guard; hints and misc have **no** IT restriction
+except the four below.
+
+**Hints (Table A5-14):** guard `hw2[10:8]==000` — anything else is the
+32-bit CPS row (footnote a: the Armv7-A/R CPS forms), UNDEFINED here;
+`hw2[11]` is don't-care. `op2 = hw2[7:0]`: 0 NOP, 1 YIELD, 2 WFE,
+3 WFI, 4 SEV, 0x14 CSDB, `1111xxxx` DBG, everything else an
+unallocated hint that executes as a NOP (§A5.2). This core has no
+event register, power management or speculation model, so every
+allocated member executes as a NOP — the same convention as the 16-bit
+hints since phase 3. CSDB is the exception: bare `InITBlock()` →
+UNPREDICTABLE → UNDEF.
+
+**Misc control (Table A5-15):** `hw2 = 1 0 x 0 x x x x opc[3:0]
+option[3:0]` — the A5-143 and DMB-page diagrams mark bits 13 and
+11:8 don't-care (parenthesized), even though gas's canonical forms all
+emit `8Fxx`. An earlier plan that guarded `hw2[11:8]==1111` was wrong:
+it would UNDEF legal encodings like `F3BF 802F`. `opc = hw2[7:4]`:
+0010 CLREX, 0100 DSB (option ≠ 0000; option 0000 is SSBB and 0100 is
+PSSBB), 0101 DMB, 0110 ISB; any other opc is "UNDEFINED in Armv7-M".
+Reserved option fields execute as SY, which is indistinguishable from
+the NOP behaviour here. IT restrictions (spec-confirmed per section):
+ISB, SSBB and PSSBB carry bare `InITBlock()` → UNDEF; DMB, DSB and
+CLREX carry none.
+
+**SEVW does not exist in DDI0403E** (Armv8-M only; gas rejects it on
+cortex-m3/m4/m7), so it is out of scope. No 16-bit barrier form exists
+anywhere either — even cortex-m0 gas emits the 32-bit `F3BF 8Fxx` for
+`dmb`/`dsb`/`isb` — and the 16-bit hints (BF00/BF10/BF20/BF30/BF40)
+have decoded as NOPs since phase 3. The DBG diagram ambiguity
+(`80Fx` vs `8Fx0`) is absorbed: `80Fx` is a hint NOP either way, and
+`8Fx0` has `hw2[10:8]=111` → UNDEF, consistent with the op1=000 guard.
+
+Verified bytes (gas 13.2, cortex-m3):
+
+| instruction | bytes | note |
+|-------------|-------|------|
+| `nop.w` / `yield.w` / `wfe.w` / `wfi.w` / `sev.w` | `f3af 8000`…`8004` | op2 = 0…4 |
+| `csdb`      | `f3af 8014` | no `.W` needed |
+| `dbg #3`    | `f3af 80f3` | op2 = `1111xxxx` |
+| `clrex`     | `f3bf 8f2f` | opc = 0010 |
+| `dsb` / `ssbb` / `pssbb` | `f3bf 8f4f` / `8f40` / `8f44` | opc = 0100 |
+| `dmb` / `dmb #1` | `f3bf 8f5f` / `8f51` | reserved option = SY |
+| `isb`       | `f3bf 8f6f` | opc = 0110 |
+| unallocated hint | `f3af 8005` | hand-encoded, executes as NOP |
+| CPS row / reserved opc | `f3af 8100`, `f3bf 8f3f` | hand-encoded UNDEF |
+
+Ground truth: tb_core s71 functional (the whole group between live
+flag checks, registers/N/Z/C/V and sticky Q untouched), s71b (hints
+and unrestricted misc inside an IT block), s72a–m UNDEF guards (CPS
+row, reserved opc, MSR/MRS/UDF/unallocated ops, and the IT-block
+restrictions); coverage32 block [17] proves the decode on the SoC
+32-bit fetch path.
+
+Test-authoring traps: (1) a "CPS row" hint must keep `hw2[14:12]=000`
+— `F3AF 9000` has `ir2[12]=1` and lands in the T4 B `.W` space (a real
+branch, ending in BUSERR, not UNDEF); (2) MOVW/MOVT put Rd in
+`ir2[11:8]`, so `F647 72FF` is `movw r2` and `movw r3,#0x7FFF` +
+`movt r3,#0x7FFF` yields `0x7FFF7FFF`, not `0x7FFFFFFF`.
+
 ### Still UNDEF in the 32-bit space (later phase-5 steps)
 
 Plain binary immediate ops other than ADDW/SUBW/ADR, the bit-field
 family and SSAT/USAT — the remaining unallocated `ir[8:4]` values —
-MSR/MRS/hints/UDF (the rest of the branches-&-misc group, including
-the `1?10` unallocated `ir2` values in the `ir2[15]==1` branch space
-and the cond-111x T3 redirect). The decoder's `default` arm UNDEFs all
-of these.
+plus MSR/MRS/UDF and the unallocated ops of the op1 = `0x0` control
+space (op `011100x`, `011111x`, `1111111` and everything else) and the
+`1?10` unallocated `ir2` values in the `ir2[15]==1` branch space. The
+decoder's `default` arm UNDEFs all of these.
 
 ## Deferred (later phases)
 
@@ -1182,6 +1256,8 @@ of these.
   post-/pre-indexed, the multiply/divide family MUL/MLA/MLS/UMULL/
   SMULL/SDIV/UDIV, the 32-bit LDM/STM family LDM/LDMIA/STM/STMIA/
   LDMDB/STMDB, the conditional branch B<c>.W T3, the bit-field
-  family SBFX/UBFX/BFI/BFC, and the saturating ops SSAT/USAT) and
+  family SBFX/UBFX/BFI/BFC, the saturating ops SSAT/USAT, and the
+  32-bit hints / miscellaneous control group (NOP.W/YIELD/WFE/WFI/
+  SEV/CSDB/DBG and CLREX/DSB/DMB/ISB/SSBB/PSSBB) and
   what is still UNDEF.
 - Exception model (SVC/BKPT become real exceptions), NVIC, MPU.

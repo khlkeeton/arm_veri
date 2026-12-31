@@ -71,6 +71,14 @@
 @                                     extremes, the optional LSL
 @                                     shift, and flag immunity — no
 @                                     N/Z/C/V writes).
+@   [17] 32-bit hints and miscellaneous control: NOP/YIELD/WFE/WFI/
+@                                     SEV/CSDB/DBG and CLREX/DSB/DMB/
+@                                     ISB/SSBB/PSSBB all execute as
+@                                     NOPs here (no event register,
+@                                     power management or observable
+@                                     barrier ordering), the
+@                                     unallocated-hint NOP rule and
+@                                     the A5-143 don't-care corners.
 @
 @ Unconditional B/BL .W (T4) are decoded since step [A]; conditional
 @ B<cond>.W (T3) joined in step [14].  Blocks [1]-[13] predate T3 and
@@ -78,7 +86,7 @@
 @ branches: blocks [1]-[5] share .Lfailtr, block [6] uses local
 @ .L6a/.L6b/.L6c, block [9] uses .L9ta-.L9tf and block [10] uses
 @ .L10ta-.L10te. Each trampoline hops to fail with a plain 16-bit B
-@ (11-bit offset, +-2048).  Blocks [14]-[16] postdate T3 and branch to
+@ (11-bit offset, +-2048).  Blocks [14]-[17] postdate T3 and branch to
 @ fail with .w (T3) directly, so no trampolines.  The far entry jump
 @ (b.w .Lmain) is the only other pre-step-14 32-bit branch.
 @
@@ -1289,6 +1297,51 @@ reset:
     cmp   r0, #7                 @ Z=1 -> NE false
     ssat  r2, #8, r0             @ result 7, flags untouched
     bne.w fail                   @ NE still false -> not taken (correct)
+    b     .L17
+.L17:
+    @ ---- [17] 32-bit hints and miscellaneous control (step 14) ----
+    @ Group = ir[15:11]==11110, hw2[15]==1; inside the op1=0x0 control
+    @ space (hw2[14:12]=0x0) op=ir[10:4] picks hints (0111010, hw2[10:8]
+    @ =op1 guard) or misc control (0111011, opc=hw2[7:4]).  No event
+    @ register, power management or observable barrier ordering exists in
+    @ this model, so every allocated member executes as a NOP (same
+    @ convention as the 16-bit hints); tb_core s71/s71b/s72 cover the
+    @ register/Q immunity and every UNDEF corner.  This block proves the
+    @ decode on the SoC 32-bit fetch path.  Fail branches use .w (T3).
+    @ 17a: the whole allocated group runs between two live-flag checks —
+    @ cmp 4,4 sets Z=1 (NE false) and bne.w must stay not-taken across
+    @ all thirteen encodings.
+    movs  r0, #4
+    cmp   r0, r0                 @ Z=1 -> NE false
+    nop.w
+    yield.w
+    wfe.w
+    wfi.w
+    sev.w
+    csdb
+    dbg   #3
+    clrex
+    dsb
+    dmb
+    isb
+    ssbb
+    pssbb
+    bne.w fail                   @ NE still false -> not taken (correct)
+    @ 17b: unallocated hint op2 (0x05) executes as a NOP per the A5.2
+    @ hint rule; gas rejects unallocated hints, so hand-encode.
+    .hword 0xF3AF
+    .hword 0x8005
+    @ 17c: don't-care corners of the A5-143 diagrams (hint hw2[11]=1,
+    @ misc hw2[13]=1, misc hw2[11:8]=0000) decode as allocated members.
+    .hword 0xF3AF
+    .hword 0x8800
+    .hword 0xF3BF
+    .hword 0xA02F
+    .hword 0xF3BF
+    .hword 0x802F
+    @ 17d: flags survived the entire group.
+    cmp   r0, #4                 @ Z=1 -> NE false
+    bne.w fail                   @ not taken (correct)
     b     .L8d
 .L8d:
     @ 8d: LoadWritePC via ldr.w pc (Rt==15): the loaded word carries the

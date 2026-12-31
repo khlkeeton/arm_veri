@@ -692,6 +692,7 @@ module arm_core (
     //   * MOV (register) T1 / LDR literal with Rt==PC inside a non-last IT slot
     //   * CBZ / CBNZ inside an IT block
     //   * IT inside an IT block
+    //   * B<c>.W (T3), CSDB, ISB, SSBB, PSSBB inside an IT block
     // =========================================================================
     always @* begin
         // ---- defaults: safe single-cycle no-op ----
@@ -1718,9 +1719,9 @@ module arm_core (
                 // it hw2[12] picks T4 (B/BL .W) from T3 (B<c>.W).
                 if (ir2[12] == 1'b1) begin
                     // ---- B / BL .W (T4) ----
-                    // B: ir2[14]==0, BL: ir2[14]==1.  (MSR/MRS/hints/UDF
-                    // share the ir2[15] group but are not decoded yet and
-                    // are absent from phase-5 tests; phase 8 owns them.)
+                    // B: ir2[14]==0, BL: ir2[14]==1.  (MSR/MRS/UDF also
+                    // live in this group but stay UNDEF via the T3-space
+                    // arm below; phase 8 owns MSR/MRS.)
                     // B/BL .W is UNPREDICTABLE inside a non-last IT slot
                     // -> UNDEF.
                     if (in_it && !last_in_it) begin
@@ -1735,15 +1736,75 @@ module arm_core (
                         d_br_taken  = 1'b1;
                     end
                 end else if (ir2[14] == 1'b0) begin
-                    // ---- B<c>.W (T3) ----
+                    // ---- B<c>.W (T3) + op1=0x0 control space ----
                     // hw1 = 11110 S cond[3:0] imm6[5:0]; hw2 = 1 0 J1 0 J2
                     // imm11[10:0].  imm32 = SignExtend(S:J2:J1:imm6:imm11:'0',
                     // 32).  T3 is conditional in its own right (cond_cur =
                     // ir[9:6], no IT block needed) but is NOT permitted
-                    // inside an IT block -> UNDEF; cond 111x redirects to
-                    // the UDF/SVC/hints space -> UNDEF here.
-                    if (in_it || ir[9:7] == 3'b111) begin
-                        cls = CLS_UNDEF;
+                    // inside an IT block (bare InITBlock(), unlike T4)
+                    // -> UNDEF.  cond<3:1> == 111 (cond 111x) redirects to
+                    // the "Related encodings" control space (B page A7-205,
+                    // Table A5-13): op = ir[10:4] then selects hints
+                    // (0111010), misc control (0111011), MSR (011100x),
+                    // MRS (011111x) or UDF (1111111).  MSR/MRS are phase 8;
+                    // everything not decoded here (incl. op1=010 rows and
+                    // unallocated ops) stays UNDEF.
+                    if (ir[9:7] == 3'b111) begin
+                        case (ir[10:4])
+                        7'b0111010: begin
+                            // ---- 32-bit hints (Table A5-14) ----
+                            // hw2[10:8] != 000 is the 32-bit CPS row
+                            // (Armv7-A/R forms, footnote a) -> UNDEF;
+                            // hw2[11] is don't-care.  No event register,
+                            // power management or speculation model here
+                            // (same convention as the 16-bit hints): NOP /
+                            // YIELD / WFE / WFI / SEV / DBG and unallocated
+                            // hints all execute as NOPs.  CSDB (op2 = 20)
+                            // is the exception: InITBlock() ->
+                            // UNPREDICTABLE -> UNDEF.
+                            if (ir2[10:8] != 3'b000)
+                                cls = CLS_UNDEF;         // 32-bit CPS row
+                            else if (in_it && ir2[7:0] == 8'd20)
+                                cls = CLS_UNDEF;         // CSDB in IT block
+                            else
+                                d_nop = 1'b1;
+                        end
+                        7'b0111011: begin
+                            // ---- miscellaneous control (Table A5-15) ----
+                            // hw2 = 1 0 x 0 x x x x opc[3:0] option[3:0]
+                            // (A5-143 / DMB page diagrams: bits 13 and
+                            // 11:8 don't-care; bit 14 and 12 are 0, which
+                            // the arm entry already enforces).  Single
+                            // master, single-cycle slaves: CLREX, DSB, DMB
+                            // and ISB have no observable effect beyond
+                            // ordering, which this model does not expose,
+                            // so they execute as NOPs (reserved option
+                            // fields behave as SY, identically).  ISB and
+                            // the SSBB (option 0000) / PSSBB (option 0100)
+                            // DSB aliases are UNPREDICTABLE inside an IT
+                            // block -> UNDEF; unassigned opc values are
+                            // "UNDEFINED in Armv7-M".
+                            case (ir2[7:4])
+                            4'b0010:   d_nop = 1'b1;   // CLREX
+                            4'b0100: begin             // DSB / SSBB / PSSBB
+                                if (in_it && (ir2[3:0] == 4'b0000 ||
+                                              ir2[3:0] == 4'b0100))
+                                    cls = CLS_UNDEF;
+                                else
+                                    d_nop = 1'b1;     // DSB
+                            end
+                            4'b0101:   d_nop = 1'b1;   // DMB
+                            4'b0110: begin             // ISB
+                                if (in_it) cls = CLS_UNDEF;
+                                else       d_nop = 1'b1;
+                            end
+                            default: cls = CLS_UNDEF;  // reserved opc
+                            endcase
+                        end
+                        default: cls = CLS_UNDEF;  // MSR / MRS / UDF / unalloc
+                        endcase
+                    end else if (in_it) begin
+                        cls = CLS_UNDEF;           // T3 branch in IT block
                     end else begin
                         d_br_kind   = 3'd1;
                         d_br_target = pc_op + br3_imm;
