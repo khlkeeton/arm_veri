@@ -19,7 +19,11 @@
 //   9. SysTick (phase 6b): reset values, CSR/RVR/CVR/CALIB field and
 //      clear-on-write behaviour, counter decrement/wrap, COUNTFLAG
 //      set/read-clear, tick pulse and TICKINT gating, RVR=0 hold.
-//  10. rvalid is asserted for exactly one cycle per request.
+//  10. NVIC register file + ICTR/ACTLR/STIR (phase 6c): reset/RO state,
+//      write-1-to-set/clear enable+pending policy with byte/halfword
+//      lanes, STIR pends and ignores unimplemented lines, IPR priority
+//      bit masking, unimplemented NVIC registers error.
+//  11. rvalid is asserted for exactly one cycle per request.
 // =============================================================================
 `timescale 1ns / 1ps
 `default_nettype none
@@ -334,10 +338,7 @@ module tb_bus;
         // UNPREDICTABLE per spec; a bus error is this SoC's deterministic
         // choice until the phase that implements the register.
         check_read(32'hE000E000, 32'h00000000, 1'b1, "scs ICSR offset (phase 7)");
-        check_read(32'hE000E004, 32'h00000000, 1'b1, "scs ICTR offset (phase 7)");
-        check_read(32'hE000E100, 32'h00000000, 1'b1, "scs NVIC offset");
         check_read(32'hE000ED04, 32'h00000000, 1'b1, "scs reserved offset");
-        check_read(32'hE000EF00, 32'h00000000, 1'b1, "scs STIR offset");
         check_read(32'hE000EFFF, 32'h00000000, 1'b1, "scs window top");
         check_write(32'hE000E020, 32'h12345678, 4'hF, 1'b1,
                     "scs unimplemented write errors");
@@ -431,7 +432,67 @@ module tb_bus;
         check_read(32'hE000E018, 32'h00000000, 1'b0, "systick rvr=0 holds cvr zero");
         check_read(32'hE000E010, 32'h00000005, 1'b0, "systick rvr=0 never sets countflag");
 
-        // --- 10. rvalid single-cycle timing ---
+        // --- 10. NVIC register file + ICTR/ACTLR/STIR (phase 6c) ---
+        check_read(32'hE000E004, 32'h00000000, 1'b0, "nvic ictr (intl insnum=0)");
+        check_read(32'hE000E008, 32'h00000000, 1'b0, "nvic actlr raz");
+        check_write(32'hE000E008, 32'hFFFFFFFF, 4'hF, 1'b0, "nvic actlr write ignored");
+        check_read(32'hE000E008, 32'h00000000, 1'b0, "nvic actlr still zero");
+        // Reset state of the enable/pending/active/priority blocks.
+        check_read(32'hE000E100, 32'h00000000, 1'b0, "nvic iser0 reset");
+        check_read(32'hE000E200, 32'h00000000, 1'b0, "nvic ispr0 reset");
+        check_read(32'hE000E300, 32'h00000000, 1'b0, "nvic iabr0 reset (no active)");
+        check_read(32'hE000E400, 32'h00000000, 1'b0, "nvic ipr0 reset");
+        // ISER/ICER: write-1-to-set / write-1-to-clear, read = state.
+        check_write(32'hE000E100, 32'h00000005, 4'hF, 1'b0, "nvic iser0 set 5");
+        check_read(32'hE000E100, 32'h00000005, 1'b0, "nvic iser0 reads 5");
+        check_read(32'hE000E180, 32'h00000005, 1'b0, "nvic icer0 reads enable state");
+        check_write(32'hE000E100, 32'h0000000A, 4'hF, 1'b0, "nvic iser0 set A (OR)");
+        check_read(32'hE000E100, 32'h0000000F, 1'b0, "nvic iser0 = 0xF");
+        check_write(32'hE000E180, 32'h00000001, 4'hF, 1'b0, "nvic icer0 clear 1");
+        check_read(32'hE000E100, 32'h0000000E, 1'b0, "nvic iser0 = 0xE after icer");
+        // Byte / halfword lanes: NVIC registers are byte/halfword
+        // accessible, so writes apply lane-by-lane per m_strb.
+        check_write(32'hE000E100, 32'h00000030, 4'b0001, 1'b0, "nvic iser0 byte lane0 set 0x30");
+        check_read(32'hE000E100, 32'h0000003E, 1'b0, "nvic iser0 byte lane effect (0x3E)");
+        check_write(32'hE000E102, 32'h00400000, 4'b1100, 1'b0, "nvic iser0 halfword lane3 set");
+        check_read(32'hE000E100, 32'h0040003E, 1'b0, "nvic iser0 halfword lane effect");
+        check_write(32'hE000E180, 32'h00000030, 4'b0001, 1'b0, "nvic icer0 byte lane0 clear 0x30");
+        check_read(32'hE000E100, 32'h0040000E, 1'b0, "nvic iser0 = 0x0040000E");
+        // ISPR/ICPR: write-1-to-set / write-1-to-clear pending.
+        check_write(32'hE000E200, 32'h00000008, 4'hF, 1'b0, "nvic ispr0 set 8");
+        check_read(32'hE000E200, 32'h00000008, 1'b0, "nvic ispr0 reads 8");
+        check_read(32'hE000E280, 32'h00000008, 1'b0, "nvic icpr0 reads pending state");
+        check_write(32'hE000E280, 32'h00000008, 4'hF, 1'b0, "nvic icpr0 clear 8");
+        check_read(32'hE000E200, 32'h00000000, 1'b0, "nvic ispr0 cleared");
+        // STIR: word-granular; INTID pends the line; >= 32 ignored;
+        // reads return zero.
+        check_read(32'hE000EF00, 32'h00000000, 1'b0, "stir reads zero (WO)");
+        check_write(32'hE000EF00, 32'h00000003, 4'hF, 1'b0, "stir intid 3");
+        check_read(32'hE000E200, 32'h00000008, 1'b0, "stir pended irq 3");
+        check_write(32'hE000EF00, 32'h0000001F, 4'hF, 1'b0, "stir intid 31");
+        check_read(32'hE000E200, 32'h80000008, 1'b0, "stir pended irq 31");
+        check_write(32'hE000EF00, 32'h00000020, 4'hF, 1'b0, "stir intid 32 (ignored)");
+        check_read(32'hE000E200, 32'h80000008, 1'b0, "stir intid >= 32 ignored");
+        check_write(32'hE000E280, 32'hFFFFFFFF, 4'hF, 1'b0, "icpr0 clear all");
+        check_read(32'hE000E200, 32'h00000000, 1'b0, "ispr0 all cleared");
+        // IPR0-7: 3 implemented priority bits per field (bits[7:5]).
+        check_write(32'hE000E400, 32'h12345678, 4'hF, 1'b0, "ipr0 write 0x12345678");
+        check_read(32'hE000E400, 32'h00204060, 1'b0, "ipr0 masks to bits[7:5]");
+        check_write(32'hE000E41C, 32'hE0E0E0E0, 4'hF, 1'b0, "ipr7 write (last register)");
+        check_read(32'hE000E41C, 32'hE0E0E0E0, 1'b0, "ipr7 readback");
+        check_write(32'hE000E404, 32'h000000A0, 4'b0001, 1'b0, "ipr1 byte lane0 write");
+        check_read(32'hE000E404, 32'h000000A0, 1'b0, "ipr1 byte lane readback");
+        // Unimplemented NVIC registers and gaps error.
+        check_read(32'hE000E104, 32'h00000000, 1'b1, "nvic iser1 reserved");
+        check_read(32'hE000E184, 32'h00000000, 1'b1, "nvic icer1 reserved");
+        check_read(32'hE000E204, 32'h00000000, 1'b1, "nvic ispr1 reserved");
+        check_read(32'hE000E284, 32'h00000000, 1'b1, "nvic icpr1 reserved");
+        check_read(32'hE000E304, 32'h00000000, 1'b1, "nvic iabr1 reserved");
+        check_read(32'hE000E420, 32'h00000000, 1'b1, "nvic ipr8 reserved");
+        check_read(32'hE000E340, 32'h00000000, 1'b1, "nvic reserved gap 0x340");
+        check_read(32'hE000E5F0, 32'h00000000, 1'b1, "nvic reserved gap 0x5F0");
+
+        // --- 11. rvalid single-cycle timing ---
         @(negedge clk);
         m_req = 1'b1; m_addr = 32'h20000000; m_we = 1'b0; m_strb = 4'b0000;
         @(negedge clk);

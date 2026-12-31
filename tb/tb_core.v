@@ -110,6 +110,10 @@
 //                CSR/RVR/CVR/CALIB field behaviour, counter decrement,
 //                and the tick pulse gated by TICKINT for the phase-7
 //                NVIC.
+//   Scenario 79: Phase 6c — NVIC register file through the bus: reset
+//                /RO state (ICTR, ACTLR, ISER/ISPR/IABR/IPR, STIR) and
+//                the write-1-to-set/clear policy plus IPR priority-bit
+//                masking.
 //
 // The m_req bus-master protocol (single-cycle request pulses, no rvalid
 // without a request) is monitored continuously.
@@ -3304,6 +3308,100 @@ module tb_core;
             if (ok) begin
                 check(halt_cause === HALT_SVC, "s78d: halt cause != SVC");
                 check((tick_count - tick0) === 32'd0, "s78d: tick pulsed with TICKINT=0");
+            end
+
+            // s79: phase 6c — NVIC register file + ICTR/ACTLR/STIR
+            //      through the bus.  s79a reads the reset/RO state
+            //      (ICTR=0, ACTLR RAZ/WI, ISER0/ISPR0/IABR0/IPR0 = 0,
+            //      STIR reads zero).  s79b round-trips the write-1-to-
+            //      set/clear policy (ISER set+clear, STIR pend, ICPR
+            //      clear-all) and the IPR priority-bit masking, deciding
+            //      nothing in-program — each result lands in its own
+            //      register for chk_reg.  Encodings gas-verified
+            //      (cortex-m3; ldr.w/str.w forms are core-supported).
+            clear_rom_head;
+            u_rom.mem[0] = 32'h2000_1000;   // initial MSP
+            u_rom.mem[1] = 32'h0000_0009;   // reset vector -> 0x08 | 1
+            poke_hw(32'h08, 16'hF24E); poke_hw(32'h0A, 16'h0000); // movw r0,#0xE000
+            poke_hw(32'h0C, 16'hF2CE); poke_hw(32'h0E, 16'h0000); // movt r0,#0xE000
+            poke_hw(32'h10, 16'h6841);             // ldr r1,[r0,#4]  ICTR
+            poke_hw(32'h12, 16'h6882);             // ldr r2,[r0,#8]  ACTLR
+            poke_hw(32'h14, 16'hF64F); poke_hw(32'h16, 16'h75FF); // movw r5,#0xFFFF
+            poke_hw(32'h18, 16'hF6CF); poke_hw(32'h1A, 16'h75FF); // movt r5,#0xFFFF
+            poke_hw(32'h1C, 16'h6085);             // str r5,[r0,#8] (RAZ/WI)
+            poke_hw(32'h1E, 16'h6882);             // ldr r2,[r0,#8] -> 0
+            poke_hw(32'h20, 16'hF24E); poke_hw(32'h22, 16'h1800); // movw r8,#0xE100
+            poke_hw(32'h24, 16'hF2CE); poke_hw(32'h26, 16'h0800); // movt r8,#0xE000
+            poke_hw(32'h28, 16'hF8D8); poke_hw(32'h2A, 16'h3000); // ldr.w r3,[r8] ISER0
+            poke_hw(32'h2C, 16'hF24E); poke_hw(32'h2E, 16'h2900); // movw r9,#0xE200
+            poke_hw(32'h30, 16'hF2CE); poke_hw(32'h32, 16'h0900); // movt r9,#0xE000
+            poke_hw(32'h34, 16'hF8D9); poke_hw(32'h36, 16'h4000); // ldr.w r4,[r9] ISPR0
+            poke_hw(32'h38, 16'hF24E); poke_hw(32'h3A, 16'h3A00); // movw r10,#0xE300
+            poke_hw(32'h3C, 16'hF2CE); poke_hw(32'h3E, 16'h0A00); // movt r10,#0xE000
+            poke_hw(32'h40, 16'hF8DA); poke_hw(32'h42, 16'h5000); // ldr.w r5,[r10] IABR0
+            poke_hw(32'h44, 16'hF24E); poke_hw(32'h46, 16'h4B00); // movw r11,#0xE400
+            poke_hw(32'h48, 16'hF2CE); poke_hw(32'h4A, 16'h0B00); // movt r11,#0xE000
+            poke_hw(32'h4C, 16'hF8DB); poke_hw(32'h4E, 16'h6000); // ldr.w r6,[r11] IPR0
+            poke_hw(32'h50, 16'hF64E); poke_hw(32'h52, 16'h7C00); // movw r12,#0xEF00
+            poke_hw(32'h54, 16'hF2CE); poke_hw(32'h56, 16'h0C00); // movt r12,#0xE000
+            poke_hw(32'h58, 16'hF8DC); poke_hw(32'h5A, 16'h7000); // ldr.w r7,[r12] STIR
+            poke_hw(32'h5C, 16'hDF00);             // svc 0
+            do_reset;
+            run_to_halt(300, ok);
+            check(ok, "s79a: no halt within cycle cap");
+            if (ok) begin
+                check(halt_cause === HALT_SVC, "s79a: halt cause != SVC");
+                chk_reg( 1, 32'h0000_0000, "s79a");  // ICTR: INTLINESNUM=0
+                chk_reg( 2, 32'h0000_0000, "s79a");  // ACTLR RAZ after write
+                chk_reg( 3, 32'h0000_0000, "s79a");  // ISER0 reset
+                chk_reg( 4, 32'h0000_0000, "s79a");  // ISPR0 reset
+                chk_reg( 5, 32'h0000_0000, "s79a");  // IABR0 reset
+                chk_reg( 6, 32'h0000_0000, "s79a");  // IPR0 reset
+                chk_reg( 7, 32'h0000_0000, "s79a");  // STIR reads zero
+            end
+
+            clear_rom_head;
+            u_rom.mem[0] = 32'h2000_1000;   // initial MSP
+            u_rom.mem[1] = 32'h0000_0009;   // reset vector -> 0x08 | 1
+            poke_hw(32'h08, 16'hF24E); poke_hw(32'h0A, 16'h1800); // movw r8,#0xE100
+            poke_hw(32'h0C, 16'hF2CE); poke_hw(32'h0E, 16'h0800); // movt r8,#0xE000
+            poke_hw(32'h10, 16'hF24E); poke_hw(32'h12, 16'h1980); // movw r9,#0xE180
+            poke_hw(32'h14, 16'hF2CE); poke_hw(32'h16, 16'h0900); // movt r9,#0xE000
+            poke_hw(32'h18, 16'hF24E); poke_hw(32'h1A, 16'h2A00); // movw r10,#0xE200
+            poke_hw(32'h1C, 16'hF2CE); poke_hw(32'h1E, 16'h0A00); // movt r10,#0xE000
+            poke_hw(32'h20, 16'hF24E); poke_hw(32'h22, 16'h2B80); // movw r11,#0xE280
+            poke_hw(32'h24, 16'hF2CE); poke_hw(32'h26, 16'h0B00); // movt r11,#0xE000
+            poke_hw(32'h28, 16'hF24E); poke_hw(32'h2A, 16'h4C00); // movw r12,#0xE400
+            poke_hw(32'h2C, 16'hF2CE); poke_hw(32'h2E, 16'h0C00); // movt r12,#0xE000
+            poke_hw(32'h30, 16'hF64E); poke_hw(32'h32, 16'h7000); // movw r0,#0xEF00
+            poke_hw(32'h34, 16'hF2CE); poke_hw(32'h36, 16'h0000); // movt r0,#0xE000
+            poke_hw(32'h38, 16'h2105);             // movs r1,#5
+            poke_hw(32'h3A, 16'hF8C8); poke_hw(32'h3C, 16'h1000); // str.w r1,[r8] ISER
+            poke_hw(32'h3E, 16'hF8D8); poke_hw(32'h40, 16'h2000); // ldr.w r2,[r8] -> 5
+            poke_hw(32'h42, 16'h2101);             // movs r1,#1
+            poke_hw(32'h44, 16'hF8C9); poke_hw(32'h46, 16'h1000); // str.w r1,[r9] ICER
+            poke_hw(32'h48, 16'hF8D8); poke_hw(32'h4A, 16'h3000); // ldr.w r3,[r8] -> 4
+            poke_hw(32'h4C, 16'h2103);             // movs r1,#3
+            poke_hw(32'h4E, 16'h6001);             // str r1,[r0]  STIR intid 3
+            poke_hw(32'h50, 16'hF8DA); poke_hw(32'h52, 16'h4000); // ldr.w r4,[r10] -> 8
+            poke_hw(32'h54, 16'hF64F); poke_hw(32'h56, 16'h71FF); // movw r1,#0xFFFF
+            poke_hw(32'h58, 16'hF6CF); poke_hw(32'h5A, 16'h71FF); // movt r1,#0xFFFF
+            poke_hw(32'h5C, 16'hF8CB); poke_hw(32'h5E, 16'h1000); // str.w r1,[r11] ICPR
+            poke_hw(32'h60, 16'hF8DA); poke_hw(32'h62, 16'h5000); // ldr.w r5,[r10] -> 0
+            poke_hw(32'h64, 16'h2178);             // movs r1,#0x78
+            poke_hw(32'h66, 16'hF8CC); poke_hw(32'h68, 16'h1000); // str.w r1,[r12] IPR0
+            poke_hw(32'h6A, 16'hF8DC); poke_hw(32'h6C, 16'h6000); // ldr.w r6,[r12] -> 0x60
+            poke_hw(32'h6E, 16'hDF00);             // svc 0
+            do_reset;
+            run_to_halt(300, ok);
+            check(ok, "s79b: no halt within cycle cap");
+            if (ok) begin
+                check(halt_cause === HALT_SVC, "s79b: halt cause != SVC");
+                chk_reg( 2, 32'h0000_0005, "s79b");  // ISER0 set
+                chk_reg( 3, 32'h0000_0004, "s79b");  // ISER0 after clear
+                chk_reg( 4, 32'h0000_0008, "s79b");  // STIR pended irq 3
+                chk_reg( 5, 32'h0000_0000, "s79b");  // ICPR clear-all
+                chk_reg( 6, 32'h0000_0060, "s79b");  // IPR0 bits[7:5] only
             end
         end
     endtask

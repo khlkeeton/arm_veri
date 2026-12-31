@@ -45,8 +45,10 @@ Implemented memory system (phase 2; SCS added in phase 6):
 * `arm_uart` — debug UART at `0x40000000` (write emits a character observed
   by the testbench; used by software tests for traceable output).
 * `arm_scs` — System Control Space at `0xE000E000` (§B3.2); phases
-  6a/6b implement the CPUID register and the SysTick timer
-  (CSR/RVR/CVR/CALIB) — see [`docs/SYSTEM.md`](docs/SYSTEM.md).
+  6a/6b/6c implement the CPUID register, the SysTick timer
+  (CSR/RVR/CVR/CALIB) and the NVIC register file (ICTR/ACTLR,
+  ISER/ICER/ISPR/ICPR/IABR/IPR, STIR) — see
+  [`docs/SYSTEM.md`](docs/SYSTEM.md).
 * `arm_bus` — region decoder per §B3.1 with a built-in error responder for
   unmapped accesses (which the core later escalates to a BusFault, §B1.5.10).
 

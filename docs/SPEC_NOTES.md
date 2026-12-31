@@ -115,6 +115,14 @@ Non-SCB (§B3.2, Table B3-6):
 | `0xE000E004` | ICTR | IMPDEF |
 | `0xE000E008` | ACTLR | IMPDEF |
 
+ICTR (§B3.2.24, implemented step 20): RO, INTLINESNUM bits[3:0]; total
+interrupt lines = 32*(INTLINESNUM+1).  This SoC: INTLINESNUM=0 → 32
+lines.  ACTLR (§B3.2.25): contents IMPDEF; the spec's defined fields are
+FP-extension defaults (AHP/DN/FZ/RMode) or reserved — with no FP
+extension this SoC makes it RAZ/WI.  STIR (§B3.2.26, `0xE000EF00`): WO,
+wdata[8:0]=INTID (exception number − 16), same effect as setting the
+matching ISPR bit; unimplemented INTIDs ignored.
+
 ## 6. SysTick (§B3.3)
 
 | Address | Register |
@@ -160,6 +168,20 @@ Operational facts (§B3.3.1/B3.3.3–B3.3.6), as implemented in step 19:
 | `0xE000E400`–`0xE000E7DC` | NVIC_IP0–59 (priority bytes) |
 
 Number of IRQs implemented by this SoC: 32 (ICTR.INTLINE = 0, IMPDEF).
+
+Facts pinned from the spec, as implemented in step 20 (phase 6c):
+
+* Registers are "byte, aligned halfword, and word accessible" (§B3.4);
+  ISER/ICER/ISPR/ICPR/IPR writes honour the strobe lanes.
+* ISER/ICPR/ISPR/ICPR use write-1-to-set / write-1-to-clear; either
+  register of a pair reads back the current state.
+* With INTLINESNUM=0, Table B3-9 ("Implemented NVIC registers", §B3.4)
+  implements ISER0/ICER0/ISPR0/ICPR0/IABR0 and IPR0–7 only — every
+  other NVIC offset is reserved (this SoC: bus error).
+* IPR: four priority fields per register; the number of implemented
+  priority bits per field is IMPDEF.  This SoC: 3 bits (bits[7:5]).
+* The active (IABR) state is set by exception entry → reads 0 until
+  the exception model lands (phase 7).
 
 ## 8. Exception model (§B1.5)
 

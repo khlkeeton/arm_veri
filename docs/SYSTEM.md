@@ -15,11 +15,20 @@ of the system region stays unmapped (bus error responder).
 
 | Offset | Register | Access | Implemented in |
 |--------|----------|--------|----------------|
+| `0x004` | ICTR | RO | step 20 (phase 6c) |
+| `0x008` | ACTLR | RW (RAZ/WI here) | step 20 (phase 6c) |
 | `0x010` | SYST_CSR | RW | step 19 (phase 6b) |
 | `0x014` | SYST_RVR | RW | step 19 (phase 6b) |
 | `0x018` | SYST_CVR | RW (clear-on-write) | step 19 (phase 6b) |
 | `0x01C` | SYST_CALIB | RO | step 19 (phase 6b) |
+| `0x100` | NVIC_ISER0 | RW | step 20 (phase 6c) |
+| `0x180` | NVIC_ICER0 | RW | step 20 (phase 6c) |
+| `0x200` | NVIC_ISPR0 | RW | step 20 (phase 6c) |
+| `0x280` | NVIC_ICPR0 | RW | step 20 (phase 6c) |
+| `0x300` | NVIC_IABR0 | RO (always 0) | step 20 (phase 6c) |
+| `0x400` | NVIC_IPR0–7 | RW | step 20 (phase 6c) |
 | `0xD00` | CPUID | RO | step 18 (phase 6a) |
+| `0xF00` | STIR | WO (reads 0) | step 20 (phase 6c) |
 
 Every other offset inside the window returns a bus error: the spec leaves
 accesses to reserved registers UNPREDICTABLE ("Instructions that are
@@ -33,8 +42,8 @@ grows with the phases:
 |---------|-----------|------|
 | 6a (step 18) | CPUID | §B3.2.3 |
 | 6b (step 19) | SysTick: CSR/RVR/CVR/CALIB at `0xE000E010`–`0xE000E01C` | §B3.3 |
-| 6c/7 | ICTR/ACTLR, NVIC (ISER/ICER/ISPR/ICPR/IABR/IP), STIR | §B3.4 |
-| 7 | SCB: ICSR, VTOR, AIRCR, SCR, CCR, SHPR*, SHCSR, CFSR/HFSR/DFSR/MMFAR/BFAR/AFSR | §B1.5, §B3.2 |
+| 6c (step 20) | ICTR/ACTLR, NVIC register file (ISER/ICER/ISPR/ICPR/IABR/IP), STIR | §B3.2.24–26, §B3.4 |
+| 7 | SCB: ICSR, VTOR, AIRCR, SCR, CCR, SHPR*, SHCSR, CFSR/HFSR/DFSR/MMFAR/BFAR/AFSR; exception model (delivery, active state, SysTick pend from tick) | §B1.5, §B3.2 |
 | — | Debug (Chapter C), PMSAv7/MPU, floating point | out of scope |
 
 ### SysTick timer (§B3.3, step 19)
@@ -69,6 +78,50 @@ Reset: `rst_n` (synchronous, active low) is shared with the core reset
 in every testbench; the SCS is the first stateful slave, so it is the
 first to need it.
 
+### NVIC register file + ICTR/ACTLR/STIR (§B3.4, §B3.2.24–26, step 20)
+
+**ICTR** (`0x004`): RO, INTLINESNUM=0 → `32*(0+1) = 32` interrupt lines
+(§B3.2.24), which is also what this SoC implements; bits[31:4] reserved
+read as zero.
+
+**ACTLR** (`0x008`): the spec's defined fields are all FP-extension
+defaults (AHP/DN/FZ/RMode) or reserved, and the register's contents are
+IMPLEMENTATION DEFINED.  This SoC implements no FP extension, so ACTLR
+is **RAZ/WI**: reads as zero, writes accepted with no error and
+ignored.
+
+**NVIC register file** (§B3.4): 32 interrupt lines per ICTR — with
+INTLINESNUM=0, Table B3-9 ("Implemented NVIC registers") implements
+ISER0/ICER0/ISPR0/ICPR0/IABR0 and IPR0–7 only; every other NVIC offset
+is reserved and errors.
+
+| Block | Offset | Policy |
+|-------|--------|--------|
+| ISER0 | `0x100` | write-1-to-set enable; reads = current enable state |
+| ICER0 | `0x180` | write-1-to-clear enable; reads = current enable state |
+| ISPR0 | `0x200` | write-1-to-set pending; reads = current pending state |
+| ICPR0 | `0x280` | write-1-to-clear pending; reads = current pending state |
+| IABR0 | `0x300` | RO; the active state is set by exception entry → reads 0 until phase 7 |
+| IPR0–7 | `0x400`–`0x41C` | 4 priority fields per register; this implementation provides **3 priority bits per field** (bits[7:5], priorities 0–7); bits[4:0] are IMPLEMENTATION DEFINED not implemented (RAZ/WI). Reset priority for every interrupt is 0 |
+
+Access sizes: the NVIC registers are "byte, aligned halfword, and word
+accessible" (§B3.4), so writes to ISER/ICER/ISPR/ICPR/IPR honour
+`m_strb` lane-by-lane (each set/clear/priority operation applies only to
+the lanes the strobes select).  The other SCS registers keep
+whole-word semantics: the spec states no sub-word access model for
+them, and this SoC's software only uses word accesses there.
+
+**STIR** (`0xF00`, §B3.2.26): write-only — `wdata[8:0]` is the INTID
+(exception number minus 16) and the write has the same effect as
+setting the matching ISPR bit; INTID ≥ 32 (unimplemented lines) is
+ignored ("applies to implemented external interrupts only").  STIR is
+word-granular; reads return zero.
+
+**Scope boundary:** this step implements the register *file* only.  The
+*effects* of enable/pending — interrupt delivery, the active state
+(IABR), and latching the SysTick `tick` event into the exception's
+pending state — belong to the exception model and land in phase 7.
+
 ### CPUID (§B3.2.3)
 
 `CPUID` (parameter `CPUID_VAL` in `rtl/arm_scs.v`) reads as **`0x410F1232`**:
@@ -87,17 +140,23 @@ writes (no bus error) and returns the full word for any access size.
 
 ### Test coverage
 
-* `tb_bus` (check sections 8–9): CPUID read, RO write ignored with read-back;
-  unimplemented offsets (ICSR/ICTR/NVIC/reserved/STIR/window top) and
+* `tb_bus` (check sections 8, 9 and 10): CPUID read, RO write ignored
+  with read-back; unimplemented offsets (ICSR/reserved/window top) and
   system addresses outside the 4K window (edges included) all error.
   Section 9 exercises SysTick cycle-accurately: reset values,
   CSR/RVR/CVR field behaviour, the tick pulse width and TICKINT
   gating, COUNTFLAG set/read-clear, counter decrement (two reads two
-  edges apart differ by exactly 2) and the RVR=0 hold.
-* `tb_core` s77/s78: CPUID and SysTick register access through the
-  core's bus path (SVC halt proves stores were accepted); a load from
-  an unimplemented SCS offset halts BUSERR; s78c/s78d count the slave's
-  tick pulses with TICKINT=1/=0.
-* `sw/tests/cpuid.s` and `sw/tests/systick.s`: end-to-end field and
-  behaviour checks through the UART PASS/FAIL marker protocol, with
-  bounded polling loops so every check is robust to cycle timing.
+  edges apart differ by exactly 2) and the RVR=0 hold.  Section 10
+  exercises the NVIC register file: reset/RO state (ICTR, ACTLR
+  RAZ/WI, ISER/ISPR/IABR/IPR, STIR reads), write-1-to-set/clear
+  enable+pending with byte/halfword strobe lanes, STIR pends (and
+  ignores INTID ≥ 32), ICPR clear-all, IPR priority-bit masking, and
+  the reserved/unimplemented NVIC gaps erroring.
+* `tb_core` s77/s78/s79: CPUID, SysTick and NVIC register access
+  through the core's bus path (SVC halt proves stores were accepted);
+  a load from an unimplemented SCS offset halts BUSERR; s78c/s78d
+  count the slave's tick pulses with TICKINT=1/=0.
+* `sw/tests/cpuid.s`, `sw/tests/systick.s` and `sw/tests/nvic.s`:
+  end-to-end field and behaviour checks through the UART PASS/FAIL
+  marker protocol, with bounded polling loops so every check is robust
+  to cycle timing.
